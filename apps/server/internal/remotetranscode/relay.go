@@ -1,0 +1,360 @@
+package remotetranscode
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultRelayMaxResumes   = 3
+	defaultRelayResumeWindow = 30 * time.Second
+	defaultRelayRetryDelay   = 50 * time.Millisecond
+)
+
+// Relay is the worker-local loopback HTTP server that FFmpeg reads from.
+// It maps each active job's loopback URL to a signed upstream request against
+// Velvet Server's source listener, verifies the server's Velvet-Proof, and
+// resumes interrupted upstream reads without ever returning a truncated body.
+type Relay struct {
+	workerName string
+	key        []byte
+	serverURL  string
+	client     *http.Client
+	server     *http.Server
+	listener   net.Listener
+	done       chan struct{}
+
+	mu   sync.RWMutex
+	jobs map[string]string // jobID -> sourceID
+
+	maxResumes   int
+	resumeWindow time.Duration
+	retryDelay   time.Duration
+	now          func() time.Time
+}
+
+// StartRelay starts a loopback source relay listening on 127.0.0.1:0.
+func StartRelay(workerName string, key []byte, serverURL, caFile string) (*Relay, error) {
+	normalized, err := normalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", serverURL)
+	if err != nil {
+		return nil, err
+	}
+	tlsCfg, err := clientTLSConfig("VELVET_TRANSCODE_WORKER_CA_FILE", caFile)
+	if err != nil {
+		return nil, err
+	}
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		TLSClientConfig:       tlsCfg,
+	}
+	client := &http.Client{
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirects are not allowed")
+		},
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("listen transcode worker source relay: %w", err)
+	}
+	relay := &Relay{
+		workerName:   workerName,
+		key:          append([]byte(nil), key...),
+		serverURL:    normalized,
+		client:       client,
+		listener:     listener,
+		done:         make(chan struct{}),
+		jobs:         make(map[string]string),
+		maxResumes:   defaultRelayMaxResumes,
+		resumeWindow: defaultRelayResumeWindow,
+		retryDelay:   defaultRelayRetryDelay,
+		now:          time.Now,
+	}
+	relay.server = &http.Server{
+		Handler:           relay,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+	}
+	go func() {
+		defer close(relay.done)
+		_ = relay.server.Serve(listener)
+	}()
+	return relay, nil
+}
+
+// Addr returns the relay's bound 127.0.0.1:<port> address.
+func (relay *Relay) Addr() string {
+	return relay.listener.Addr().String()
+}
+
+// JobURL returns the loopback HTTP URL FFmpeg uses for jobID.
+func (relay *Relay) JobURL(jobID string) string {
+	return "http://" + relay.Addr() + "/jobs/" + jobID + "/source"
+}
+
+// Register binds jobID to sourceID while the job is active.
+func (relay *Relay) Register(jobID, sourceID string) {
+	relay.mu.Lock()
+	relay.jobs[jobID] = sourceID
+	relay.mu.Unlock()
+}
+
+// Unregister removes jobID so future requests for it return 404.
+func (relay *Relay) Unregister(jobID string) {
+	relay.mu.Lock()
+	delete(relay.jobs, jobID)
+	relay.mu.Unlock()
+}
+
+// Close shuts down the loopback relay and releases upstream connections.
+func (relay *Relay) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := relay.server.Shutdown(ctx)
+	<-relay.done
+	relay.client.CloseIdleConnections()
+	return err
+}
+
+func (relay *Relay) clock() time.Time {
+	if relay.now != nil {
+		return relay.now()
+	}
+	return time.Now()
+}
+
+func (relay *Relay) lookup(jobID string) (string, bool) {
+	relay.mu.RLock()
+	sourceID, ok := relay.jobs[jobID]
+	relay.mu.RUnlock()
+	return sourceID, ok
+}
+
+func (relay *Relay) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
+		writer.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	rest, ok := strings.CutPrefix(request.URL.Path, "/jobs/")
+	if !ok {
+		writer.WriteHeader(http.StatusNotFound)
+		return
+	}
+	jobID, ok := strings.CutSuffix(rest, "/source")
+	if !ok || jobID == "" || strings.Contains(jobID, "/") {
+		writer.WriteHeader(http.StatusNotFound)
+		return
+	}
+	sourceID, active := relay.lookup(jobID)
+	if !active {
+		writer.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	origRange := request.Header.Get("Range")
+	origIfRange := request.Header.Get("If-Range")
+
+	resp, err := relay.fetchUpstream(request.Context(), request.Method, sourceID, origRange, origIfRange)
+	if err != nil {
+		writer.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer func() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	for _, header := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "Content-Type", "Last-Modified"} {
+		if value := resp.Header.Get(header); value != "" {
+			writer.Header().Set(header, value)
+		}
+	}
+	writer.WriteHeader(resp.StatusCode)
+
+	if request.Method == http.MethodHead {
+		return
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		_, _ = io.Copy(writer, resp.Body)
+		return
+	}
+
+	var startOffset, endOffset, totalSize int64
+	var hasEnd bool
+	expectedBytes := int64(-1)
+	if resp.StatusCode == http.StatusPartialContent {
+		start, end, total, parsed := parseContentRange(resp.Header.Get("Content-Range"))
+		if !parsed {
+			panic(http.ErrAbortHandler)
+		}
+		startOffset, endOffset, totalSize, hasEnd = start, end, total, true
+		expectedBytes = end - start + 1
+	} else if resp.ContentLength >= 0 {
+		startOffset = 0
+		expectedBytes = resp.ContentLength
+		if expectedBytes > 0 {
+			endOffset = expectedBytes - 1
+			hasEnd = true
+			totalSize = expectedBytes
+		}
+	}
+
+	if expectedBytes == 0 {
+		return
+	}
+
+	buffer := make([]byte, 32<<10)
+	var copied int64
+	resumes := 0
+	var resumeDeadline time.Time
+	currentBody := resp.Body
+	resp.Body = nil
+	defer func() {
+		if currentBody != nil {
+			_ = currentBody.Close()
+		}
+	}()
+
+	for {
+		n, readErr := currentBody.Read(buffer)
+		if n > 0 {
+			if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
+				return
+			}
+			copied += int64(n)
+		}
+		if readErr == nil {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			if expectedBytes < 0 || copied >= expectedBytes {
+				return
+			}
+		}
+		if request.Context().Err() != nil {
+			return
+		}
+		_ = currentBody.Close()
+		currentBody = nil
+
+		if resumeDeadline.IsZero() {
+			resumeDeadline = relay.clock().Add(relay.resumeWindow)
+		}
+
+		resumed, nextBody := relay.resumeUpstream(
+			request.Context(),
+			sourceID,
+			startOffset+copied,
+			endOffset,
+			totalSize,
+			hasEnd,
+			origIfRange,
+			&resumes,
+			resumeDeadline,
+		)
+		if !resumed {
+			// Abort the downstream response so FFmpeg never mistakes a
+			// truncated upstream read for a clean EOF.
+			panic(http.ErrAbortHandler)
+		}
+		currentBody = nextBody
+	}
+}
+
+func (relay *Relay) resumeUpstream(ctx context.Context, sourceID string, from, end, total int64,
+	hasEnd bool, ifRange string, resumes *int, deadline time.Time) (bool, io.ReadCloser) {
+	rangeHeader := fmt.Sprintf("bytes=%d-", from)
+	if hasEnd {
+		rangeHeader = fmt.Sprintf("bytes=%d-%d", from, end)
+	}
+	for *resumes < relay.maxResumes && !relay.clock().After(deadline) {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		if *resumes > 0 && relay.retryDelay > 0 {
+			timer := time.NewTimer(relay.retryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return false, nil
+			case <-timer.C:
+			}
+		}
+		*resumes++
+		resp, err := relay.fetchUpstream(ctx, http.MethodGet, sourceID, rangeHeader, ifRange)
+		if err != nil {
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			_ = resp.Body.Close()
+			continue
+		}
+		gotStart, gotEnd, gotTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || gotStart != from || (hasEnd && gotEnd != end) || (total > 0 && gotTotal != total) {
+			_ = resp.Body.Close()
+			continue
+		}
+		return true, resp.Body
+	}
+	return false, nil
+}
+
+func (relay *Relay) fetchUpstream(ctx context.Context, method, sourceID, rangeHeader, ifRange string) (*http.Response, error) {
+	targetURL := relay.serverURL + "/v1/source/" + sourceID
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	if ifRange != "" {
+		req.Header.Set("If-Range", ifRange)
+	}
+	nonce, err := SignRequest(req, relay.workerName, relay.key, DirWorkerToServer, nil, relay.clock())
+	if err != nil {
+		return nil, err
+	}
+	resp, err := relay.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if !VerifyProof(resp.Header.Get(ProofHeader), relay.key, ProofServerResponse, nonce) {
+		_ = resp.Body.Close()
+		return nil, errors.New("server response proof verification failed")
+	}
+	return resp, nil
+}
+
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	rest, found := strings.CutPrefix(strings.TrimSpace(header), "bytes ")
+	if !found {
+		return 0, 0, 0, false
+	}
+	span, totalText, found := strings.Cut(rest, "/")
+	if !found {
+		return 0, 0, 0, false
+	}
+	startText, endText, found := strings.Cut(span, "-")
+	if !found {
+		return 0, 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(startText, 10, 64)
+	end, err2 := strconv.ParseInt(endText, 10, 64)
+	total, err3 := strconv.ParseInt(totalText, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || start < 0 || end < start || total <= end {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}

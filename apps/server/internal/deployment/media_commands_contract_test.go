@@ -11,11 +11,13 @@ import (
 	"testing"
 )
 
-// Every ffmpeg and ffprobe command is built by internal/mediaexec, which opens inputs under
+// Every ffmpeg and ffprobe command is built by internal/mediaexec, which opens local inputs under
 // -protocol_whitelist file,crypto,data (the packaged build has network protocols
-// compiled in). A command built with exec.Command or exec.CommandContext directly must run a
-// named non-media tool, pass its arguments through mediaexec.FFmpegArgs or FFprobeArgs, or be one
-// of the generic launchers below, which never run FFmpeg.
+// compiled in), and opens a transcode worker's single loopback relay input under
+// -protocol_whitelist http,tcp and -format_whitelist of single-file demuxers. A command built with
+// exec.Command or exec.CommandContext directly must run a named non-media tool, pass its arguments
+// through mediaexec.FFmpegArgs, FFprobeArgs or RemoteFFmpegArgs, or be one of the generic launchers
+// below, which never run FFmpeg.
 func TestEveryMediaCommandIsBuiltWithTheProtocolWhitelist(t *testing.T) {
 	nonMediaTools := map[string]bool{"docker": true, "uname": true, "go": true, "sync": true, "purge": true, "sh": true}
 	genericLaunchers := map[string]bool{
@@ -82,7 +84,8 @@ func TestEveryMediaCommandIsBuiltWithTheProtocolWhitelist(t *testing.T) {
 				ast.Inspect(argument, func(inner ast.Node) bool {
 					if inner, ok := inner.(*ast.SelectorExpr); ok {
 						if pkg, ok := inner.X.(*ast.Ident); ok && pkg.Name == "mediaexec" &&
-							(inner.Sel.Name == "FFmpegArgs" || inner.Sel.Name == "FFprobeArgs") {
+							(inner.Sel.Name == "FFmpegArgs" || inner.Sel.Name == "FFprobeArgs" ||
+								inner.Sel.Name == "RemoteFFmpegArgs") {
 							whitelisted = true
 						}
 					}
@@ -102,5 +105,60 @@ func TestEveryMediaCommandIsBuiltWithTheProtocolWhitelist(t *testing.T) {
 	}
 	if checked < 5 {
 		t.Fatalf("checked only %d command constructions", checked)
+	}
+}
+
+// RemoteFFmpeg / RemoteFFmpegArgs widen the protocol whitelist for the worker's
+// loopback relay; only internal/remotetranscode may call them.
+func TestRemoteFFmpegIsUsedOnlyByTheTranscodeWorker(t *testing.T) {
+	root := "../.."
+	files := token.NewFileSet()
+	calls := 0
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			switch entry.Name() {
+			case "node_modules", "testdata", "sdk", "bundled-plugins":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		relative, _ := filepath.Rel(root, path)
+		relative = filepath.ToSlash(relative)
+		if relative == "internal/mediaexec/mediaexec.go" {
+			return nil
+		}
+		parsed, err := parser.ParseFile(files, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(parsed, func(node ast.Node) bool {
+			selector, ok := node.(*ast.SelectorExpr)
+			if !ok || (selector.Sel.Name != "RemoteFFmpeg" && selector.Sel.Name != "RemoteFFmpegArgs") {
+				return true
+			}
+			pkg, ok := selector.X.(*ast.Ident)
+			if !ok || pkg.Name != "mediaexec" {
+				return true
+			}
+			calls++
+			if !strings.HasPrefix(relative, "internal/remotetranscode/") {
+				t.Errorf("%s: mediaexec.%s may be called only by internal/remotetranscode",
+					files.Position(selector.Pos()), selector.Sel.Name)
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 {
+		t.Fatal("no call to mediaexec.RemoteFFmpeg found in internal/remotetranscode")
 	}
 }
