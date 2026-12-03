@@ -312,6 +312,24 @@ func TestRunFailsADamagedSourceWithoutReadingItAgain(t *testing.T) {
 	}
 }
 
+// TestRunLogsTheWorkerThatCalledTheSourceDamaged checks the log names the
+// worker whose classification ended the job.
+func TestRunLogsTheWorkerThatCalledTheSourceDamaged(t *testing.T) {
+	logs := captureWarnings(t)
+	remote := &fakeRemote{devices: []RemoteDevice{remoteGPU},
+		err: RemoteFailure(RemoteFailureUndecodable, "invalid data found")}
+	if _, _, localRuns, err := remoteRun(t, remote); err == nil || localRuns != 0 {
+		t.Fatalf("Run = %v with %d local runs, want the job to end on the worker's word", err, localRuns)
+	}
+	text := logs.String()
+	for _, want := range []string{"a remote worker classified the source as damaged", "worker=gpu1",
+		"class=media_undecodable", "asset_id=asset-1", "executor=vaapi"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("log lacks %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestRemoteBackgroundJobsHoldTheirDeviceSlot(t *testing.T) {
 	budget := NewBackgroundBudget(func(context.Context) (int, bool) { return 100, true })
 	ctx := context.WithValue(context.Background(), backgroundBudgetKey{}, budget)

@@ -221,13 +221,13 @@ func TestRemoteGenerationEndToEnd(t *testing.T) {
 				t.Fatalf("reads not comparable: source %d, local %d in %d runs, remote FFmpeg %d in %d runs",
 					reads.Bytes, localRead, localRuns, remoteConsumed, remoteRuns)
 			}
-			// The source server reads what the same job reads locally (a
-			// cover or a sprite that grabs each tile reads the file more than
-			// once, here as there), at most a sixteenth more (the relay's
-			// read-ahead), and the rest of each run's last range.
-			if limit := localRead + localRead/relayReadAheadShare + remoteRuns*64<<10; reads.Bytes > limit {
-				t.Fatalf("source server read %d bytes; the same job reads %d locally (limit %d)", reads.Bytes,
-					localRead, limit)
+			// The source server reads no more than the same job reads
+			// locally (a cover or a sprite that grabs each tile reads the
+			// file more than once, here as there): the relay reads ahead
+			// only past a stream's first 4 MiB, and no job here leaves a
+			// stream that long unfinished.
+			if reads.Bytes > localRead {
+				t.Fatalf("source server read %d bytes; the same job reads %d locally", reads.Bytes, localRead)
 			}
 		})
 	}

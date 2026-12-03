@@ -15,19 +15,25 @@ import (
 // A generation job's FFmpeg asks the relay for bounded ranges
 // (mediaexec's remote source options: -request_size), on demand, so what it
 // asks for is what it reads, as a local FFmpeg reads a file. Passed through
-// as they come, those ranges would read the source exactly but cost one
-// source request per 64 KiB of a long sequential read. So the relay reads
-// ahead along a stream of ranges that follow one another, in proportion to
-// what FFmpeg has already read on it: a range that does not continue an
-// earlier one is fetched exactly as asked; a range that does is served from
-// that stream's source window, and when the window is spent the next one is
-// a sixteenth of what the stream has read (relayReadAheadShare), at least the
-// range asked for and at most relayMaxWindow. A stream FFmpeg leaves (it
-// seeks, or it is done) leaves at most the unread rest of one window: what
-// the source server reads for a stream is at most a sixteenth more than FFmpeg
-// read on it. A stream under 1 MiB is read exactly.
+// as they come, those ranges read the source exactly but cost one source
+// request per 32 KiB of a long sequential read. So once a stream of ranges
+// that follow one another has read relayReadAheadAfter, the relay reads
+// ahead along it, in proportion to what FFmpeg has read on it: a range that
+// does not continue an earlier one, or continues a stream still within its
+// first relayReadAheadAfter, is fetched exactly as asked; past that, a
+// continuing range is served from the stream's source window, and when the
+// window is spent the next one is a sixteenth of what the stream has read
+// (relayReadAheadShare), at least the range asked for and at most
+// relayMaxWindow. Stills, scene covers and the other short reads are read
+// exactly. A long stream FFmpeg leaves (it seeks, or it is done) leaves at
+// most the unread rest of one window: what the source server reads for it is
+// at most a sixteenth more than FFmpeg read past its first
+// relayReadAheadAfter.
 const (
 	relayMaxWindow = 4 << 20
+	// relayReadAheadAfter is what a stream reads exactly, range by range,
+	// before the relay reads ahead along it.
+	relayReadAheadAfter = 4 << 20
 	// relayReadAheadShare is the share of a stream's reads its next window
 	// reads ahead: one in sixteen.
 	relayReadAheadShare = 16
@@ -246,11 +252,14 @@ func (relay *Relay) serveWindowed(writer http.ResponseWriter, request *http.Requ
 	var resumeDeadline time.Time
 	for stream.next <= end {
 		if stream.body == nil || stream.next > stream.end {
-			// The window is spent and FFmpeg reads on: the next window is a
-			// share of what the stream has read, and covers at least this
-			// range.
+			// The window is spent and FFmpeg reads on: the next window covers
+			// this range and, past the stream's first relayReadAheadAfter, a
+			// share of what the stream has read.
 			stream.close()
-			size := max(end-stream.next+1, min((stream.next-stream.start)/relayReadAheadShare, relayMaxWindow))
+			size := end - stream.next + 1
+			if read := stream.next - stream.start; read >= relayReadAheadAfter {
+				size = max(size, min(read/relayReadAheadShare, relayMaxWindow))
+			}
 			windowEnd := min(stream.next+size-1, stream.total-1)
 			body, err := relay.fetchWindow(jobCtx, sourceID, stream.next, windowEnd, stream.total, ifRange)
 			if err != nil {

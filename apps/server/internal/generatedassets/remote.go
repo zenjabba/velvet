@@ -262,6 +262,15 @@ func (generator remoteGenerator) Generate(ctx context.Context, input, output str
 	slog.Info("generating asset on a remote worker", "asset_id", params.assetID, "asset_type", params.AssetType,
 		"worker", generator.device.Worker, "executor", generator.device.Backend)
 	err = generator.transport.Generate(ctx, generator.device, input, output, job)
+	if class := RemoteFailureClass(err); class == RemoteFailureDamaged || class == RemoteFailureUndecodable {
+		// The job ends on the worker's word, without a decode here (which
+		// would read the source again): this line is what traces a wrong
+		// call back to the worker that made it.
+		slog.Warn("a remote worker classified the source as damaged; the job ends without a decode on this host",
+			"asset_id", params.assetID, "asset_type", params.AssetType, "worker", generator.device.Worker,
+			"executor", generator.device.Backend, "class", class, "error", err)
+		return err
+	}
 	if err != nil {
 		slog.Warn("remote asset generation failed", "asset_id", params.assetID, "asset_type", params.AssetType,
 			"worker", generator.device.Worker, "executor", generator.device.Backend, "error", err)

@@ -99,26 +99,28 @@ source, and returns exactly one file.
   connection) skips the remaining worker devices: this host makes the asset, so a job's source is
   read by one worker at most.
 - **Logs:** the server logs `generating asset on a remote worker` and `generated asset on a remote
-  worker` (or `remote asset generation failed`) with the asset ID, type, worker and executor, and
+  worker` (or `remote asset generation failed`, or `a remote worker classified the source as
+  damaged` when the worker's class ends the job) with the asset ID, type, worker and executor, and
   `remote generation source reads` with the bytes the source listener served for the job. The
   worker logs `running remote generation job` and `remote generation job finished` with the bytes
   its relay received and passed to FFmpeg.
 
 ### Source reads
 
-A remote generation job reads about what the same job reads locally, never the whole file unless
-the job needs all of it. Its source grant serves only GETs of one bounded range of at most 4 MiB,
+A remote generation job reads no more than the same job reads locally, apart from one case
+described below, and never the whole file unless the job needs all of it. Its source grant serves only GETs of one bounded range of at most 4 MiB,
 without `If-Range`, and answers anything else, a request without a range or an open-ended one
 included, with `416`; the relay refuses the same requests from FFmpeg before they reach the server.
 The worker's FFmpeg asks its relay for bounded 32 KiB ranges on demand
 (`-multiple_requests 1 -initial_request_size 32768 -request_size 32768`), each only once it has read
-the last: the blocks a local FFmpeg reads a file in. The relay passes a range that does not continue
-an earlier one through exactly. For ranges that follow one another it reads ahead in proportion to
-what FFmpeg has already read on that stream, a sixteenth of it, between the range asked for and
-4 MiB, so a long sequential read costs few source requests. When FFmpeg seeks or stops, at most the
-unread rest of one window has been read for nothing: the source listener serves at most a sixteenth
-more than FFmpeg read on each stream, and a stream under 1 MiB exactly what it asked for. Each
-job keeps at most four streams open, and they close when the job ends. Socket buffers on the
+the last: the blocks a local FFmpeg reads a file in. The relay passes each range through exactly
+until a stream of ranges that follow one another has read 4 MiB. Past that it reads ahead along the
+stream in proportion to what FFmpeg has already read on it, a sixteenth of it, between the range
+asked for and 4 MiB, so a long sequential read costs few source requests. Stills, scene covers and
+other short reads are therefore read exactly as FFmpeg asks. The one case that can read more than
+local is a long stream FFmpeg leaves part way (it seeks, or it is done): the unread rest of its
+last window was read for nothing, at most a sixteenth of what FFmpeg read on that stream past its
+first 4 MiB. Each job keeps at most four streams open, and they close when the job ends. Socket buffers on the
 source listener and the relay are bounded to 512 KiB, so little that FFmpeg has not asked for is in
 flight when it seeks.
 
@@ -129,13 +131,15 @@ keyframe before each one. Measured on a 7.1 MB, 30-second 640x360 H.264 file wit
 
 | Job | Read locally | Read by the source listener for the worker |
 | --- | --- | --- |
-| Still at 12 s | 688,128 bytes | 694,400 bytes in 21 requests |
-| Scene cover, 5 candidates | 9,830,400 bytes | 10,045,530 bytes in 219 requests |
-| Sprite sheet, 3 tiles on keyframes (one pass) | 7,131,488 bytes (the whole file) | 7,131,488 bytes in 60 requests |
-| Sprite sheet, 15 tiles (the pass ends short; each tile grabbed) | 35,215,112 bytes | 33,588,574 bytes in 485 requests |
+| Still at 12 s | 688,128 bytes | 688,128 bytes in 21 requests |
+| Scene cover, 5 candidates | 9,830,400 bytes | 9,732,096 bytes in 297 requests |
+| Sprite sheet, 3 tiles on keyframes (one pass) | 7,131,488 bytes (the whole file) | 7,131,488 bytes in 137 requests |
+| Sprite sheet, 15 tiles (the pass ends short; each tile grabbed) | 34.7–35.6 MB | 31.8–32.0 MB in about 895 requests |
 | Preview, three 1 s cuts | 1,536,155 bytes | 1,212,416 bytes in 37 requests |
 
-The 15-tile sprite's figures vary by a few hundred kilobytes from run to run, on both sides.
+The 15-tile sprite's figures vary from run to run, on both sides; the others did not vary over three
+runs. These are bytes read through the file system, by FFmpeg locally and by the source listener
+for the worker; the file system client's own readahead applies on both sides and is not counted.
 
 A job that falls back to this host after a remote failure reads the source again here, except
 where the worker refused it before reading (busy, no free slot) or reported the source damaged.
@@ -317,12 +321,18 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 
 - Of generated assets, only JPEG stills, sprite sheets and previews are offloaded; fingerprints,
   seek videos, PNG stills and cached renditions still run on the server host.
-- A remote generation job can read a little more of the source than the same job locally (up to a
-  sixteenth more per sequential stream, see [Source reads](#source-reads)), and a job that falls back
-  after a remote failure reads it again on the server host (one worker read at most, then this
-  host's).
+- A long sequential stream that FFmpeg leaves part way can read up to a sixteenth more than FFmpeg
+  read on it past its first 4 MiB (see [Source reads](#source-reads)); shorter reads are exact.
+  A job that falls back after a remote failure reads the source again on the server host (one
+  worker read at most, then this host's).
 - A worker's `media_damaged` or `media_undecodable` class ends the job on the worker's word, once
-  it has read the source: the server does not decode the source again to confirm it.
+  it has read the source: the server does not decode the source again to confirm it. The server
+  logs `a remote worker classified the source as damaged` with the worker, so a wrong call can be
+  traced. As for local damage, the asset is not permanent at once: scene opens never retry it, but
+  the background presentation walk queues it again on its passes until it has failed
+  `AutomaticPresentationAssetAttemptLimit` (6) times, each attempt reading the source again; after
+  that it stays failed until the file is replaced, its source is reopened, or it is regenerated by
+  hand.
 - The server cannot tell a worker to stop offering generation; remove the worker, or leave
   `VELVET_REMOTE_TRANSCODE_SOFTWARE` unset to keep worker CPUs out of it.
 - Server and worker must run an FFmpeg with matching version and build configuration (keep both

@@ -123,26 +123,50 @@ func TestWindowedRelayServesRangesThatSplitWindows(t *testing.T) {
 	}
 }
 
-func TestWindowedRelayReadsLittlePastAStreamFFmpegLeaves(t *testing.T) {
-	const size = 8 << 20
-	job := newWindowedJob(t, size)
-	consumed := int64(0)
-	read := func(start, length int64) {
+// sequentialReader reads job's ranges as FFmpeg does, 64 KiB at a time, and
+// counts what it read.
+func sequentialReader(t *testing.T, job *windowedJob, consumed *int64) func(start, length int64) {
+	return func(start, length int64) {
+		t.Helper()
 		for offset := start; offset < start+length; offset += 65536 {
 			end := min(offset+65535, start+length-1)
 			status, _, body := job.get(t, offset, end)
 			if status != http.StatusPartialContent || !bytes.Equal(body, job.content[offset:end+1]) {
 				t.Fatalf("bytes %d-%d: status %d, %d bytes", offset, end, status, len(body))
 			}
-			consumed += int64(len(body))
+			*consumed += int64(len(body))
 		}
 	}
+}
+
+// TestWindowedRelayReadsShortStreamsExactly checks streams within their
+// first relayReadAheadAfter read exactly what FFmpeg asked for, however it
+// leaves them.
+func TestWindowedRelayReadsShortStreamsExactly(t *testing.T) {
+	const size = 8 << 20
+	job := newWindowedJob(t, size)
+	consumed := int64(0)
+	read := sequentialReader(t, job, &consumed)
 	read(0, 32768)       // the header
 	read(3<<20, 900_000) // a seek, then a cut
 	read(6<<20, 100_000) // another
+	if usage := job.reads(); usage.Bytes != consumed {
+		t.Fatalf("source server read %d bytes for FFmpeg's %d", usage.Bytes, consumed)
+	}
+}
+
+// TestWindowedRelayReadsLittlePastALongStreamFFmpegLeaves checks a long
+// stream FFmpeg leaves read at most a sixteenth more than FFmpeg read past
+// its first relayReadAheadAfter.
+func TestWindowedRelayReadsLittlePastALongStreamFFmpegLeaves(t *testing.T) {
+	const size = 16 << 20
+	job := newWindowedJob(t, size)
+	consumed := int64(0)
+	read := sequentialReader(t, job, &consumed)
+	read(0, 6<<20+100_000) // a long read, then a seek
+	read(14<<20, 65536)
 	usage := job.reads()
-	// Each stream reads at most a sixteenth past what FFmpeg read on it.
-	if limit := consumed + consumed/relayReadAheadShare; usage.Bytes > limit {
+	if limit := consumed + (consumed-relayReadAheadAfter)/relayReadAheadShare; usage.Bytes > limit {
 		t.Fatalf("source server read %d bytes for FFmpeg's %d (limit %d)", usage.Bytes, consumed, limit)
 	}
 	t.Logf("FFmpeg read %d bytes; the source server read %d in %d requests", consumed, usage.Bytes, usage.Requests)
