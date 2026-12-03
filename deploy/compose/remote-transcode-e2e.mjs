@@ -207,6 +207,101 @@ async function runSetupAndRemote(client, deadline) {
   console.log(`SESSION_ID=${sessionID}`);
 }
 
+// generateAsset requests one generated asset on demand, waits until it is
+// ready, and checks that its content is the kind of file asked for.
+async function generateAsset(client, libraryID, path, body, magic, deadline) {
+  const started = await client.request(
+    `/api/v1/libraries/${checkID(libraryID)}/generated-assets/${path}`,
+    { method: "POST", body: JSON.stringify(body) },
+    [200, 202],
+  );
+  const assetID = started.asset?.id;
+  if (started.created !== true) {
+    // An asset that already existed says nothing about where this run makes one.
+    throw new Error(`Generated asset ${assetID} already existed`);
+  }
+  const assetURL = `/api/v1/libraries/${checkID(libraryID)}/generated-assets/${checkID(assetID)}`;
+  const asset = await pollUntil(deadline, `generated ${body.type || "thumbnail"} ${assetID}`, async () => {
+    const current = await client.request(assetURL);
+    if (current.status === "ready") return current;
+    if (current.status === "failed") {
+      throw new Error(`Generated asset ${assetID} failed: ${JSON.stringify(current)}`);
+    }
+    return undefined;
+  });
+  const content = await client.request(`${assetURL}/content`, {}, [200], "bytes", 64 * 1024 * 1024);
+  if (!magic(content.bytes)) {
+    throw new Error(`Generated asset ${assetID} is not the file asked for (${content.type}, ${content.bytes.length} bytes)`);
+  }
+  return asset.id;
+}
+
+const isJPEG = (bytes) => bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+const isMP4 = (bytes) => bytes.length > 12 && bytes.subarray(4, 8).toString("latin1") === "ftyp";
+
+// runGenerate makes a still, a scrubber sprite and a hover preview of the
+// scene, one after another. E2E_VARIANT changes their sizes, so a second run
+// makes new assets instead of finding the first run's.
+async function runGenerate(client, deadline) {
+  const libraryID = process.env.E2E_LIBRARY_ID;
+  const sceneID = process.env.E2E_SCENE_ID;
+  const variant = Number(process.env.E2E_VARIANT || 0);
+  if (!libraryID || !sceneID) {
+    throw new Error("E2E_LIBRARY_ID and E2E_SCENE_ID are required for the generate step");
+  }
+  const scene = await client.request(`/api/v1/scenes/${checkID(sceneID)}`);
+  const rendition = scene.editions?.[0]?.presentations?.[0]?.renditions?.[0];
+  const blobID = rendition?.blob?.id;
+  if (!rendition?.id || !blobID) {
+    throw new Error("Scene has no rendition with a blob");
+  }
+  // Sizes the presentation walk does not ask for, so each request makes a new asset.
+  const [width, height] = variant ? [256, 144] : [384, 216];
+  const key = `e2e-${variant}-${randomUUID()}`;
+  const thumbnail = await generateAsset(client, libraryID, "thumbnails",
+    { blobId: blobID, idempotencyKey: `${key}-thumbnail`, width, height, timestampMs: 12000 + variant * 1000 },
+    isJPEG, deadline);
+  console.log(`ASSET_thumbnail=${thumbnail}`);
+  // Ten 5 s tiles cover the 40 s fixture.
+  const sprite = await generateAsset(client, libraryID, "seek",
+    { blobId: blobID, renditionId: rendition.id, type: "sprite", idempotencyKey: `${key}-sprite`,
+      width: width / 2, height: height / 2, intervalMs: 5000, columns: 5, rows: 2 },
+    isJPEG, deadline);
+  console.log(`ASSET_sprite=${sprite}`);
+  // The first run's preview samples the whole rendition; the second's is
+  // one cut.
+  const cut = variant ? { startMs: 6000, durationMs: 3000 } : { startMs: 0, durationMs: 10000 };
+  const preview = await generateAsset(client, libraryID, "seek",
+    { blobId: blobID, renditionId: rendition.id, type: "preview", idempotencyKey: `${key}-preview`,
+      width, height, ...cut },
+    isMP4, deadline);
+  console.log(`ASSET_preview=${preview}`);
+}
+
+// runBackground waits for the scene cover the presentation walk queues in the
+// background after the scan, and prints every generated still, sprite and
+// preview of the library (all of them background work, as this step runs
+// before any is asked for).
+async function runBackground(client, deadline) {
+  const libraryID = process.env.E2E_LIBRARY_ID;
+  if (!libraryID) {
+    throw new Error("E2E_LIBRARY_ID is required for the background step");
+  }
+  const assets = await pollUntil(deadline, "the background scene cover", async () => {
+    const page = await client.request(`/api/v1/libraries/${checkID(libraryID)}/generated-assets?limit=100`);
+    const failed = page.items?.find((asset) => asset.type === "thumbnail" && asset.status === "failed");
+    if (failed) {
+      throw new Error(`Background cover ${failed.id} failed`);
+    }
+    return page.items?.some((asset) => asset.type === "thumbnail" && asset.status === "ready") ? page.items : undefined;
+  });
+  for (const asset of assets) {
+    if (["thumbnail", "sprite", "preview"].includes(asset.type) && asset.status === "ready") {
+      console.log(`BACKGROUND_${asset.type}=${asset.id}`);
+    }
+  }
+}
+
 async function runFallback(client, deadline) {
   const sceneID = process.env.E2E_SCENE_ID;
   if (!sceneID) {
@@ -230,6 +325,10 @@ async function main() {
     await runSetupAndRemote(client, deadline);
   } else if (step === "fallback") {
     await runFallback(client, deadline);
+  } else if (step === "generate") {
+    await runGenerate(client, deadline);
+  } else if (step === "background") {
+    await runBackground(client, deadline);
   } else {
     throw new Error(`Unknown E2E_STEP: ${step}`);
   }

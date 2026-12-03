@@ -1,7 +1,7 @@
 # Test overlay for deploy/compose/remote-transcode-e2e.sh.
 # Adds a software-only velvet-transcode-worker container on velvet-private, wires
-# velvet-server to offload software video transcodes to it, and mounts the E2E driver
-# script read-only into velvet-web.
+# velvet-server to offload software video transcodes and generated stills, sprites
+# and previews to it, and mounts the E2E driver script read-only into velvet-web.
 services:
   velvet-transcode-worker:
     image: "${VELVET_SERVER_IMAGE:?Set VELVET_SERVER_IMAGE}"
@@ -14,7 +14,9 @@ services:
       VELVET_TRANSCODE_WORKER_ADDR: ":8090"
       VELVET_TRANSCODE_WORKER_SERVER_URL: "http://velvet-server:8091"
       VELVET_TRANSCODE_WORKER_SCRATCH_DIR: /var/lib/velvet-worker
-      VELVET_TRANSCODE_WORKER_MAX_JOBS: "2"
+      # One playback job, one generation job, and the slot a worker keeps for
+      # playback.
+      VELVET_TRANSCODE_WORKER_MAX_JOBS: "3"
       VELVET_LOG_LEVEL: info
       TMPDIR: /tmp
     volumes:

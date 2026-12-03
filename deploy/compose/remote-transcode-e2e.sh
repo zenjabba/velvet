@@ -1,5 +1,6 @@
 #!/bin/sh
-# End-to-end Docker test for remote playback transcoding and local fallback.
+# End-to-end Docker test for remote playback transcoding, remote generation of
+# stills, sprites and previews, and local fallback for both.
 # Runs from a clean checkout on a host with Docker and nothing else.
 # Never modifies or deletes Docker images, volumes, or data it did not create.
 set -eu
@@ -199,6 +200,91 @@ else
   fail "server log missing 'running remote playback transcode' for session $REMOTE_SESSION_ID"
 fi
 
+# check_generated_on prints the generate step's asset IDs and checks where
+# each one was made: "remote" wants the server's line for it naming the
+# worker's software executor, "local" wants no such line.
+check_generated_on() {
+  where=$1
+  output=$2
+  logs=$(compose logs --no-color velvet-server 2>&1)
+  for asset_type in thumbnail sprite preview; do
+    asset_id=$(printf '%s\n' "$output" | sed -n "s/^ASSET_${asset_type}=//p" | tail -n 1)
+    if [ -z "$asset_id" ]; then
+      fail "generate step returned no $asset_type"
+      continue
+    fi
+    remote_lines=$(printf '%s\n' "$logs" | grep 'generated asset on a remote worker' | grep -F "$asset_id" || true)
+    if [ "$where" = remote ]; then
+      if printf '%s\n' "$remote_lines" | grep -q 'software'; then
+        pass "$asset_type $asset_id was made on worker1's software executor"
+      else
+        fail "server log has no remote generation of $asset_type $asset_id"
+      fi
+    elif [ -z "$remote_lines" ]; then
+      pass "$asset_type $asset_id was made on this host"
+    else
+      fail "$asset_type $asset_id was made remotely while the worker was stopped"
+    fi
+  done
+}
+
+LIBRARY_ID=$(printf '%s\n' "$REMOTE_OUTPUT" | sed -n 's/^LIBRARY_ID=//p' | tail -n 1)
+test -n "$LIBRARY_ID"
+
+echo "==> Waiting for the background scene cover the scan queued"
+BACKGROUND_OUTPUT=$(compose exec -T -e E2E_STEP=background -e E2E_LIBRARY_ID="$LIBRARY_ID" velvet-web \
+  node /opt/velvet-smoke/remote-transcode-e2e.mjs)
+BACKGROUND_LOGS=$(compose logs --no-color velvet-server 2>&1 | grep 'generated asset on a remote worker' || true)
+for line in $(printf '%s\n' "$BACKGROUND_OUTPUT" | sed -n 's/^BACKGROUND_//p'); do
+  asset_type=${line%%=*}
+  asset_id=${line#*=}
+  if printf '%s\n' "$BACKGROUND_LOGS" | grep -F "$asset_id" | grep -q 'software'; then
+    made_on="worker1's software executor"
+  else
+    made_on="this host"
+  fi
+  if [ "$asset_type" = thumbnail ]; then
+    if [ "$made_on" = "this host" ]; then
+      fail "background cover $asset_id was made on this host while worker1 was up"
+    else
+      pass "background cover $asset_id was made on $made_on"
+    fi
+  else
+    # The preview generation policy may keep backlog sprites and previews
+    # off GPUs, and so on this host: reported, not checked.
+    printf 'INFO: background %s %s was made on %s\n' "$asset_type" "$asset_id" "$made_on"
+  fi
+done
+if ! printf '%s\n' "$BACKGROUND_OUTPUT" | grep -q '^BACKGROUND_thumbnail='; then
+  fail "no background cover was made"
+fi
+
+echo "==> Generating a still, a sprite and a hover preview on the worker"
+GENERATE_OUTPUT=$(compose exec -T -e E2E_STEP=generate -e E2E_LIBRARY_ID="$LIBRARY_ID" -e E2E_SCENE_ID="$SCENE_ID" \
+  -e E2E_VARIANT=0 velvet-web node /opt/velvet-smoke/remote-transcode-e2e.mjs)
+pass "remote generation delivered a still, a sprite and a preview"
+check_generated_on remote "$GENERATE_OUTPUT"
+
+WORKER_LOGS=$(compose logs --no-color velvet-transcode-worker 2>&1)
+GENERATION_JOBS=$(printf '%s\n' "$WORKER_LOGS" | grep -c 'remote generation job finished' || true)
+if [ "$GENERATION_JOBS" -ge 3 ]; then
+  pass "worker log recorded $GENERATION_JOBS finished generation jobs"
+else
+  fail "worker log recorded $GENERATION_JOBS finished generation jobs, want >= 3"
+fi
+LEFT_FOLDERS=0
+for job_id in $(printf '%s\n' "$WORKER_LOGS" | grep 'remote generation job finished' |
+  sed -n 's/.*job_id[=":]*\([A-Za-z0-9_-]\{22,64\}\).*/\1/p'); do
+  if [ -e "$E2E_ROOT/worker-scratch/jobs/$job_id" ]; then
+    LEFT_FOLDERS=$((LEFT_FOLDERS + 1))
+  fi
+done
+if [ "$LEFT_FOLDERS" -eq 0 ]; then
+  pass "worker removed its generation job folders"
+else
+  fail "worker left $LEFT_FOLDERS generation job folders in its scratch"
+fi
+
 echo "==> Stopping velvet-transcode-worker and verifying local software fallback (720p H.264)"
 compose stop velvet-transcode-worker
 
@@ -214,6 +300,13 @@ else
   fail "server log missing 'running local playback transcode' for fallback session $FALLBACK_SESSION_ID"
 fi
 
+echo "==> Generating a still, a sprite and a hover preview with the worker stopped"
+FALLBACK_GENERATE_OUTPUT=$(compose exec -T -e E2E_STEP=generate -e E2E_LIBRARY_ID="$LIBRARY_ID" \
+  -e E2E_SCENE_ID="$SCENE_ID" -e E2E_VARIANT=1 velvet-web node /opt/velvet-smoke/remote-transcode-e2e.mjs)
+pass "local generation delivered a still, a sprite and a preview"
+check_generated_on local "$FALLBACK_GENERATE_OUTPUT"
+SERVER_LOGS_AFTER=$(compose logs --no-color velvet-server 2>&1)
+
 echo "==> Summary: $PASS_COUNT passed, $FAIL_COUNT failed"
 if [ "$FAIL_COUNT" -ne 0 ]; then
   echo "--- velvet-server logs ---" >&2
@@ -222,4 +315,4 @@ if [ "$FAIL_COUNT" -ne 0 ]; then
   printf '%s\n' "$WORKER_LOGS" >&2
   exit 1
 fi
-echo "PASS: remote transcode E2E and local fallback succeeded."
+echo "PASS: remote transcode and generation E2E and local fallback succeeded."

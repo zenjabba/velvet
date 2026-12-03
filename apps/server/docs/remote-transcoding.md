@@ -1,8 +1,8 @@
 # Remote transcoding
 
-Velvet Server can offload playback video transcodes to one or more stateless GPU transcode workers
-running on separate hosts on the same LAN. When no workers are configured, Velvet runs unchanged on
-the server host.
+Velvet Server can offload playback video transcodes, and the generation of stills, scrubber sprites
+and hover previews, to one or more stateless GPU transcode workers running on separate hosts on the
+same LAN. When no workers are configured, Velvet runs unchanged on the server host.
 
 ## What runs remotely and what stays on the server
 
@@ -10,10 +10,14 @@ A transcode worker is the same `velvet-server` binary started as `velvet-server 
 It has no database connection, no Valkey connection, no media mount, and no user credentials.
 
 - **Runs on the worker:** live and on-demand VOD playback video transcodes targeted at a worker's
-  probed hardware encoder (or software video transcodes when `VELVET_REMOTE_TRANSCODE_SOFTWARE=true`).
-- **Stays on the server:** library scanning, `ffprobe` inspection, perceptual fingerprints,
-  thumbnails, sprites, previews, seek videos, direct play, remux/copy-only playback, audio-only
-  transcodes, subtitle extraction, package validation, caching, authorization, and client delivery.
+  probed hardware encoder (or software video transcodes when `VELVET_REMOTE_TRANSCODE_SOFTWARE=true`),
+  and JPEG stills, scrubber sprite sheets, hover previews and stereo previews, on a worker GPU whose
+  generation graphs passed the worker's probe (or on its CPU when
+  `VELVET_REMOTE_TRANSCODE_SOFTWARE=true`). See [Generated stills, sprites and previews](#generated-stills-sprites-and-previews).
+- **Stays on the server:** library scanning, `ffprobe` inspection, perceptual fingerprints, PNG,
+  cropped and square stills, seek videos, WebVTT cue files, cached renditions, direct play,
+  remux/copy-only playback, audio-only transcodes, subtitle extraction, package validation, caching,
+  authorization, and client delivery.
 
 The server remains the sole planner and supervisor. It decides the stream plan, constructs the exact
 FFmpeg arguments, runs the stall breaker and progressive/VOD publisher, and serves every HLS
@@ -51,6 +55,76 @@ manifest and segment to clients.
 7. **Teardown:** when FFmpeg exits (or when the server cancels the job), the worker flushes any
    final files, sends an exit frame, removes the job's scratch directory, and closes the relay. The
    server immediately revokes the `sourceId`.
+
+## Generated stills, sprites and previews
+
+A generation job is not a list of FFmpeg arguments. The server sends a structured job: the asset
+type (`thumbnail`, `sprite`, `preview` or `preview_stereo`), its parameters (size, timestamps,
+sprite grid, preview cuts, stereo crop plan), and the worker device to run it on. The worker runs
+the same `generatedassets` generators the server would run, against the job's loopback relay
+source, and returns exactly one file.
+
+- **Which devices:** each worker probes the generation graphs of its own GPUs, as the server probes
+  its own, and reports the devices that passed in `GET /v1/capabilities` (`generation`). The server
+  plans those devices first, then each worker's CPU when `VELVET_REMOTE_TRANSCODE_SOFTWARE=true`,
+  then its own executors as before. A worker GPU is skipped while its stall breaker is open, for a
+  file the breaker quarantined, for a heavy source this host runs on its CPU alone, and while
+  `VELVET_BACKGROUND_HARDWARE_DEVICE` pins this host's decodes; worker CPUs still take those jobs.
+  Backlog work the preview policy keeps off GPUs, and stills that are PNG, cropped or square, run
+  only on this host.
+- **Slots:** a worker accepts a generation job only while it keeps one job slot free for playback
+  (`activeJobs + 1 < maxJobs`), and the server runs at most one generation job at a time on each
+  remote device (`remote:<worker>:<selector>`, the key playback and the stall breaker use, so
+  VA-API and QSV on one render node share it). A job that waits more than 30 seconds for the device
+  runs on the next executor instead. Background jobs wait for the processing controls before they
+  start, as local ones do, so none starts while background processing is paused (one already
+  running finishes), and each also takes that remote device's background slot. On-demand work
+  waits for neither.
+- **What comes back:** one file, `generated.jpg` for a still or sprite sheet (at most 64 MiB) or
+  `generated.mp4` for a preview (at most 512 MiB). The server refuses any other name, a second
+  file, or a larger one, writes it as `<name>.tmp` beside the job's output and renames it into
+  place, then validates it as it validates local output (image size, sheet geometry, preview
+  duration and streams) before the asset is stored.
+- **Failures:** an exit frame carries a failure class. `media_damaged` and `media_undecodable` fail
+  the job as a local run would, without reading the source again on this host. A stall, an
+  unsupported stream, an unavailable device, output that fails validation, a refusal (the worker or
+  device busy) or a lost connection lets the next executor run, ending with this host's own.
+- **Logs:** the server logs `generating asset on a remote worker` and `generated asset on a remote
+  worker` (or `remote asset generation failed`) with the asset ID, type, worker and executor, and
+  `remote generation source reads` with the bytes the source listener served for the job. The
+  worker logs `running remote generation job` and `remote generation job finished` with the bytes
+  its relay received and passed to FFmpeg.
+
+### Source reads
+
+A remote generation job reads about what the same job reads locally, never the whole file unless
+the job needs all of it. The worker's FFmpeg asks its relay for bounded 32 KiB ranges on demand
+(`-multiple_requests 1 -initial_request_size 32768 -request_size 32768`), each only once it has read
+the last: the blocks a local FFmpeg reads a file in. The relay passes a range that does not continue
+an earlier one through exactly. For ranges that follow one another it reads ahead in proportion to
+what FFmpeg has already read on that stream, a sixteenth of it, between the range asked for and
+4 MiB, so a long sequential read costs few source requests. When FFmpeg seeks or stops, at most the
+unread rest of one window has been read for nothing: the source listener serves at most a sixteenth
+more than FFmpeg read on each stream, and a stream under 1 MiB exactly what it asked for. Each
+job keeps at most four streams open, and they close when the job ends. Socket buffers on the
+source listener and the relay are bounded to 512 KiB, so little that FFmpeg has not asked for is in
+flight when it seeks.
+
+Some jobs read parts of a file more than once, on the server host as on a worker: a scene cover
+runs FFmpeg once per candidate frame, and a sprite that grabs each tile seeks and decodes from the
+keyframe before each one. Measured on a 7.1 MB, 30-second 640x360 H.264 file with a keyframe every
+10 seconds:
+
+| Job | Read locally | Read by the source listener for the worker |
+| --- | --- | --- |
+| Still at 12 s | 688,128 bytes | 694,400 bytes in 21 requests |
+| Scene cover, 5 candidates | 9,830,400 bytes | 10,045,530 bytes in 219 requests |
+| Sprite sheet, 3 tiles on keyframes (one pass) | 7,131,488 bytes (the whole file) | 7,131,488 bytes in 60 requests |
+| Sprite sheet, 15 tiles (the pass ends short; each tile grabbed) | 35,280,648 bytes | 33,442,424 bytes in 485 requests |
+| Preview, three 1 s cuts | 1,536,155 bytes | 1,212,416 bytes in 37 requests |
+
+A job that falls back to this host after a remote failure reads the source again here, except
+where the worker refused it before reading (busy, no free slot) or reported the source damaged.
 
 ## Security model
 
@@ -223,8 +297,13 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 
 ## Known limitations
 
-- Only playback video transcodes are offloaded; background jobs (fingerprints, thumbnails, sprites,
-  previews, seek videos, cached renditions) still run on the server host.
+- Of generated assets, only JPEG stills, sprite sheets and previews are offloaded; fingerprints,
+  seek videos, PNG stills and cached renditions still run on the server host.
+- A remote generation job can read a little more of the source than the same job locally (up to a
+  sixteenth more per sequential stream, see [Source reads](#source-reads)), and a job that falls back
+  after a remote failure reads it again on the server host.
+- The server cannot tell a worker to stop offering generation; remove the worker, or leave
+  `VELVET_REMOTE_TRANSCODE_SOFTWARE` unset to keep worker CPUs out of it.
 - Server and worker must run an FFmpeg with matching version and build configuration (keep both
   hosts on the same `VELVET_VERSION` image release).
 - Workers are statically configured in `VELVET_REMOTE_TRANSCODE_WORKERS`; changing the worker list
@@ -237,13 +316,17 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 - After a stall pauses a remote device, the server's recovery probe cannot reach it, so the device
   page can keep showing the outage. The device itself is used again once its cooldown ends.
 
-## Wire protocol v1 summary
+## Wire protocol v2 summary
+
+Version 2 adds generation. Server and worker must run the same protocol version; the pool refuses
+a worker on another.
 
 | Endpoint | Direction | Auth | Purpose |
 | --- | --- | --- | --- |
 | `GET /healthz` | local healthcheck | none | Returns `200 ok` while the worker process is serving. |
-| `GET /v1/capabilities` | server → worker | `server-to-worker` + `worker-response` proof | Returns protocol version, worker name, runtime identity, `ready`, `maxJobs`, `activeJobs`, `softwareThreads`, and probed hardware `devices`. |
+| `GET /v1/capabilities` | server → worker | `server-to-worker` + `worker-response` proof | Returns protocol version, worker name, runtime identity, `ready`, `maxJobs`, `activeJobs`, `softwareThreads`, probed hardware `devices`, and `generation`: each device whose generation graphs passed, with its asset types. |
 | `POST /v1/jobs` | server → worker | `server-to-worker` + `worker-response` proof | JSON body `{jobId, arguments, sourceId, timeoutSeconds}` (max 1 MiB). Response is `application/octet-stream` carrying sequential frames. |
+| `POST /v1/generate` | server → worker | `server-to-worker` + `worker-response` proof | JSON body `{jobId, sourceId, timeoutSeconds, backend, selector, job: {assetType, params}}`. `503` when the worker has no slot to spare. Response frames as for `/v1/jobs`, with one `F` frame. |
 | `GET`/`HEAD /v1/source/<sourceId>` | worker → server | `worker-to-server` + `server-response` proof | Serves the job's single registered source file with `Range` and `If-Range` support. |
 
 Each response frame on `POST /v1/jobs` has a 5-byte header: 1-byte ASCII type followed by a 4-byte
@@ -254,4 +337,5 @@ big-endian unsigned payload length:
 - `H`: empty heartbeat (sent every 5 s while idle; server disconnects after 30 s with no frames).
 - `F`: completed output file (`uint16` big-endian filename length, UTF-8 filename, raw file bytes;
   up to 512 MiB).
-- `X`: final JSON exit record `{"exitCode": <int>, "error": "<string>"}` (up to 64 KiB).
+- `X`: final JSON exit record `{"exitCode": <int>, "error": "<string>", "class": "<string>"}` (up to
+  64 KiB). `class` names a failed generation job's failure class and is left out otherwise.
