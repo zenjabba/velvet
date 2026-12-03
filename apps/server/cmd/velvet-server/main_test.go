@@ -80,7 +80,7 @@ func TestVersionPrintsBuildMetadataWithoutServing(t *testing.T) {
 }
 
 func TestUnknownArgumentsAreUsageErrors(t *testing.T) {
-	for _, arguments := range [][]string{{"serve"}, {"--version"}, {"verison"}, {"version", "extra"}, {""}} {
+	for _, arguments := range [][]string{{"serve"}, {"--version"}, {"verison"}, {"version", "extra"}, {"transcode-worker", "extra"}, {""}} {
 		var stdout, stderr bytes.Buffer
 		status := runCommand(arguments, &stdout, &stderr, func() error {
 			t.Fatalf("%q must not start the server", arguments)
@@ -100,7 +100,8 @@ func TestHelpPrintsUsage(t *testing.T) {
 	if status := runCommand([]string{"help"}, &stdout, &stderr, func() error { t.Fatal("help must not serve"); return nil }); status != 0 {
 		t.Fatalf("help exit status = %d", status)
 	}
-	if !strings.Contains(stdout.String(), "velvet-server version") {
+	if !strings.Contains(stdout.String(), "velvet-server version") ||
+		!strings.Contains(stdout.String(), "velvet-server transcode-worker") {
 		t.Fatalf("help must list the commands: %q", stdout.String())
 	}
 }

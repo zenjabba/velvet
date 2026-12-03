@@ -1129,3 +1129,41 @@ func TestLoadReadsTheBundledPluginAutoUpgradeSetting(t *testing.T) {
 		t.Fatal("non-boolean automatic upgrade setting accepted")
 	}
 }
+
+func TestLoadRemoteTranscodeConfiguration(t *testing.T) {
+	configuration, err := Load()
+	if err != nil {
+		t.Fatalf("default Load() failed: %v", err)
+	}
+	if configuration.RemoteTranscode.Enabled() {
+		t.Fatal("remote transcoding must be disabled by default")
+	}
+
+	key := base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	t.Setenv("VELVET_REMOTE_TRANSCODE_WORKERS", "gpu1=http://192.0.2.10:8090")
+	t.Setenv("VELVET_REMOTE_TRANSCODE_KEYS", "gpu1="+key)
+	t.Setenv("VELVET_REMOTE_TRANSCODE_SOURCE_ADDR", "127.0.0.1:8091")
+	t.Setenv("VELVET_REMOTE_TRANSCODE_SOFTWARE", "true")
+
+	configuration, err = Load()
+	if err != nil {
+		t.Fatalf("Load() with valid remote transcode config failed: %v", err)
+	}
+	if !configuration.RemoteTranscode.Enabled() {
+		t.Fatal("remote transcoding should be enabled")
+	}
+	if len(configuration.RemoteTranscode.Workers) != 1 || configuration.RemoteTranscode.Workers[0].Name != "gpu1" {
+		t.Fatalf("workers = %+v, want [gpu1]", configuration.RemoteTranscode.Workers)
+	}
+	if !configuration.RemoteTranscode.Software {
+		t.Fatal("RemoteTranscode.Software should be true")
+	}
+	if configuration.RemoteTranscode.SourceAddr != "127.0.0.1:8091" {
+		t.Fatalf("SourceAddr = %q, want 127.0.0.1:8091", configuration.RemoteTranscode.SourceAddr)
+	}
+
+	t.Setenv("VELVET_REMOTE_TRANSCODE_KEYS", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() accepted a remote worker without a key")
+	}
+}

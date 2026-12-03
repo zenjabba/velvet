@@ -49,6 +49,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/processing"
 	"github.com/Velvet-Project/velvet-server/internal/recommendations"
 	"github.com/Velvet-Project/velvet-server/internal/releases"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscode"
 	"github.com/Velvet-Project/velvet-server/internal/scanner"
 	"github.com/Velvet-Project/velvet-server/internal/stashimport"
 	"github.com/Velvet-Project/velvet-server/internal/storage"
@@ -409,7 +410,75 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 		encodeMode = generatedAssetService.PlaybackEncodeMode
 		cpuDecodeReady = generatedAssetService.CPUDecodePlaybackReady
 	}
-	playbackPlanner := playback.New(database, jobService)
+	// Which FFmpeg is in use: the packaged one or one the operator supplied. Identified
+	// once (it hashes both binaries), logged once at start, and reported on the admin media-devices
+	// page. An operator-supplied FFmpeg is accepted; the log says so.
+	// Identification is bounded and runs in the background; the device page reports "identifying"
+	// until it finishes and never waits on it.
+	pinned := buildinfo.PinnedMediaBinaries(goruntime.GOARCH)
+	mediaRuntime := mediaruntime.NewIdentifier(configuration.FFmpegPath, configuration.FFprobePath,
+		mediaruntime.Pinned{FFmpegSHA256: pinned.FFmpegSHA256, FFprobeSHA256: pinned.FFprobeSHA256,
+			ParityVerified: pinned.ParityVerified})
+	if configuration.FFmpegPath != "" {
+		go func() { slog.Info(mediaRuntime.Run(context.Background()).Summary()) }()
+	}
+	var remotePool *remotetranscode.Pool
+	var remoteRunner playback.RemoteRunner
+	var playbackCapabilities playback.CapabilitySource = jobService
+	if configuration.RemoteTranscode.Enabled() {
+		sourceRegistry := remotetranscode.NewSourceRegistry()
+		workerKeys := make(map[string][]byte, len(configuration.RemoteTranscode.Workers))
+		for _, worker := range configuration.RemoteTranscode.Workers {
+			workerKeys[worker.Name] = worker.Key
+		}
+		sourceAuth := remotetranscode.NewAuthenticator(workerKeys)
+		if _, err = start(life, "remote transcode source server", func() (*remotetranscode.SourceServer, error) {
+			return remotetranscode.StartSourceServer(
+				configuration.RemoteTranscode.SourceAddr,
+				configuration.RemoteTranscode.SourceTLSCertFile,
+				configuration.RemoteTranscode.SourceTLSKeyFile,
+				sourceRegistry,
+				sourceAuth,
+			)
+		}, (*remotetranscode.SourceServer).Close); err != nil {
+			return nil, fmt.Errorf("initialize remote transcode source server: %w", err)
+		}
+		remotePool, err = start(life, "remote transcode pool", func() (*remotetranscode.Pool, error) {
+			pool, err := remotetranscode.NewPool(configuration.RemoteTranscode, sourceRegistry,
+				mediaRuntime.Current, graphBuild)
+			if err != nil {
+				return nil, fmt.Errorf("initialize remote transcode pool: %w", err)
+			}
+			pool.StartPolling(context.Background())
+			return pool, nil
+		}, (*remotetranscode.Pool).Close)
+		if err != nil {
+			return nil, err
+		}
+		remoteRunner = remotePool
+		playbackCapabilities = remotePlaybackCapabilities{local: jobService, pool: remotePool}
+		localEncodeMode := encodeMode
+		encodeMode = func(executor, device string) string {
+			if mode, remote := remotePool.EncodeMode(executor, device); remote {
+				return mode
+			}
+			if localEncodeMode != nil {
+				return localEncodeMode(executor, device)
+			}
+			return ""
+		}
+		localCPUDecodeReady := cpuDecodeReady
+		cpuDecodeReady = func(executor, selector string) bool {
+			if ready, remote := remotePool.CPUDecodeReady(executor, selector); remote {
+				return ready
+			}
+			if localCPUDecodeReady != nil {
+				return localCPUDecodeReady(executor, selector)
+			}
+			return false
+		}
+	}
+	playbackPlanner := playback.New(database, playbackCapabilities)
 	playbackStartup := playback.NewStartupTracker()
 	playbackPlanner.SetStartupTracker(playbackStartup)
 	if configuration.FFprobePath != "" {
@@ -430,6 +499,7 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 				GraphBuild:          graphBuild,
 				EncodeMode:          encodeMode,
 				CPUDecodeReady:      cpuDecodeReady,
+				Remote:              remoteRunner,
 				FirstOutputDeadline: configuration.PlaybackFirstOutputDeadline,
 				StallWindow:         configuration.PlaybackStallWindow,
 				Demand:              playbackDemand,
@@ -554,18 +624,6 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 			slog.Warn("offline authorization unavailable", "reason", "signing_key_unavailable")
 			offlineSigner = nil
 		}
-	}
-	// Which FFmpeg is in use: the packaged one or one the operator supplied. Identified
-	// once (it hashes both binaries), logged once at start, and reported on the admin media-devices
-	// page. An operator-supplied FFmpeg is accepted; the log says so.
-	// Identification is bounded and runs in the background; the device page reports "identifying"
-	// until it finishes and never waits on it.
-	pinned := buildinfo.PinnedMediaBinaries(goruntime.GOARCH)
-	mediaRuntime := mediaruntime.NewIdentifier(configuration.FFmpegPath, configuration.FFprobePath,
-		mediaruntime.Pinned{FFmpegSHA256: pinned.FFmpegSHA256, FFprobeSHA256: pinned.FFprobeSHA256,
-			ParityVerified: pinned.ParityVerified})
-	if configuration.FFmpegPath != "" {
-		go func() { slog.Info(mediaRuntime.Run(context.Background()).Summary()) }()
 	}
 	deps := httpapi.Dependencies{
 		OfflineAuthorization: offlineSigner,
@@ -1234,4 +1292,31 @@ func listenPorts(address string) ([]int, error) {
 		return nil, fmt.Errorf("VELVET_HTTP_ADDR must name a numeric port from 1 to 65535")
 	}
 	return []int{port}, nil
+}
+
+// remotePlaybackCapabilities keeps GeneratedAssetCapabilities local while
+// appending eligible remote worker encoders after local sensed encoders.
+type remotePlaybackCapabilities struct {
+	local playback.CapabilitySource
+	pool  *remotetranscode.Pool
+}
+
+func (capabilities remotePlaybackCapabilities) GeneratedAssetCapabilities(ctx context.Context) ([]generatedassets.Capability, error) {
+	return capabilities.local.GeneratedAssetCapabilities(ctx)
+}
+
+func (capabilities remotePlaybackCapabilities) SensedPlaybackEncoders(ctx context.Context) ([]generatedassets.Capability, error) {
+	var local []generatedassets.Capability
+	if sensor, ok := capabilities.local.(interface {
+		SensedPlaybackEncoders(context.Context) ([]generatedassets.Capability, error)
+	}); ok {
+		if encoders, err := sensor.SensedPlaybackEncoders(ctx); err == nil {
+			local = encoders
+		}
+	}
+	remote := capabilities.pool.Encoders()
+	result := make([]generatedassets.Capability, 0, len(local)+len(remote))
+	result = append(result, local...)
+	result = append(result, remote...)
+	return result, nil
 }

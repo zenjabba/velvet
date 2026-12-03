@@ -20,6 +20,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/buildinfo"
 	"github.com/Velvet-Project/velvet-server/internal/config"
 	"github.com/Velvet-Project/velvet-server/internal/extensions"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscode"
 	"github.com/Velvet-Project/velvet-server/internal/storage"
 )
 
@@ -29,6 +30,7 @@ func main() {
 
 const usage = `usage:
   velvet-server                      start the server (configured through VELVET_* environment)
+  velvet-server transcode-worker     start a remote GPU transcode worker (VELVET_TRANSCODE_WORKER_*)
   velvet-server version              print build metadata as JSON and exit
   velvet-server healthcheck <readiness-url>
   velvet-server backup create|list|plan|apply <library-id> [...]
@@ -58,6 +60,12 @@ func runCommand(arguments []string, stdout, stderr io.Writer, serve func() error
 		err = runHealthcheck(arguments[1:])
 	case arguments[0] == "extension-worker":
 		err = runExtensionWorker(arguments[1:])
+	case arguments[0] == "transcode-worker":
+		if len(arguments) != 1 {
+			fmt.Fprint(stderr, usage)
+			return 2
+		}
+		err = runTranscodeWorker()
 	case arguments[0] == "backup":
 		err = runBackupCommand(arguments[1:])
 	default:
@@ -187,6 +195,10 @@ func runBackupCommand(arguments []string) error {
 
 func runExtensionWorker(arguments []string) error {
 	return extensions.RunWorkerCommand(context.Background(), arguments, os.Stdin, os.Stdout, os.Stderr)
+}
+
+func runTranscodeWorker() error {
+	return remotetranscode.RunWorker()
 }
 
 func runHealthcheck(arguments []string) error {

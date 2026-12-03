@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Velvet-Project/velvet-server/internal/remotedevice"
 )
 
 // The server snapshot is typed as it is built: every string Core
@@ -149,6 +151,9 @@ var trailingNumber = regexp.MustCompile(`([0-9]{1,6})$`)
 func DeviceLabel(executor, selector string) string {
 	if executor == "" || executor == "software" || executor == "none" || !inSet(Executors, executor) {
 		return ""
+	}
+	if _, local, ok := remotedevice.Split(selector); ok {
+		selector = local
 	}
 	match := trailingNumber.FindString(selector)
 	if match == "" {

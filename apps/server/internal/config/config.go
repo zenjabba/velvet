@@ -20,6 +20,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/personalizationpin"
 	"github.com/Velvet-Project/velvet-server/internal/pluginsources"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscode"
 )
 
 const (
@@ -256,6 +257,9 @@ type Config struct {
 	// IP addresses, CIDR prefixes or DNS names. Requests from it are not charged
 	// to the per-address personalization PIN budget; forwarded headers are never read.
 	WebGatewayPeers []string
+	// RemoteTranscode configures optional remote GPU transcode workers
+	// (VELVET_REMOTE_TRANSCODE_*). Empty disables remote transcoding.
+	RemoteTranscode remotetranscode.ServerConfig
 }
 
 func Load() (Config, error) {
@@ -496,6 +500,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	remoteTranscode, err := remotetranscode.LoadServerConfigFromEnv()
+	if err != nil {
+		return Config{}, err
+	}
 	managedMediaRoot := stringFromEnv("VELVET_MANAGED_MEDIA_ROOT", defaultManagedMediaRoot)
 	generatedAssetRoot := stringFromEnv("VELVET_GENERATED_ASSET_DIR", defaultGeneratedAssetRoot)
 	defaultConfiguredFaceModelRoot := filepath.Join(managedMediaRoot, "extension-models", "people-identification")
@@ -585,6 +593,7 @@ func Load() (Config, error) {
 		FaceInferenceModelRoot:         stringFromEnv("VELVET_FACE_INFERENCE_MODEL_ROOT", defaultConfiguredFaceModelRoot),
 		PersonalizationPIN:             personalizationPIN,
 		WebGatewayPeers:                valuesFromEnv("VELVET_WEB_GATEWAY_PEERS"),
+		RemoteTranscode:                remoteTranscode,
 	}
 	if err := config.loadPlaybackStall(); err != nil {
 		return Config{}, err
@@ -791,6 +800,9 @@ func (config Config) Validate() error {
 	if _, err := gatewaypeer.Parse(config.WebGatewayPeers, nil); err != nil {
 		return fmt.Errorf("VELVET_WEB_GATEWAY_PEERS is invalid: %w", err)
 	}
+	if err := config.RemoteTranscode.Validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -813,7 +825,8 @@ func (config Config) validateDemoIsolation() error {
 	}
 	if config.MetadataImageImports || len(config.BackupEncryptionKey) != 0 || len(config.MetadataCredentialKey) != 0 || config.BootstrapDeviceToken != "" ||
 		len(config.BootstrapDeviceScopes) != 0 || config.ProtocolServiceToken != "" || config.AutomationDeviceToken != "" ||
-		len(config.WebhookPathMappings) != 0 || config.FaceInferenceSocket != "" || len(config.DeviceCredentialKey) != 0 {
+		len(config.WebhookPathMappings) != 0 || config.FaceInferenceSocket != "" || len(config.DeviceCredentialKey) != 0 ||
+		config.RemoteTranscode.Enabled() {
 		return fmt.Errorf("demo mode rejects production-capable imports, shared secrets, and protocol credentials")
 	}
 	return nil

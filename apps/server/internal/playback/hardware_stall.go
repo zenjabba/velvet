@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hardwarestall"
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscode"
 	"github.com/Velvet-Project/velvet-server/internal/storage"
 	"github.com/Velvet-Project/velvet-server/internal/transcode"
 )
@@ -122,6 +124,9 @@ type ffmpegWatch struct {
 	// restart.
 	base int
 	vod  *vodRunner
+	// remote, when set, runs FFmpeg on a remote transcode worker instead of
+	// spawning a local process.
+	remote *remoteRun
 }
 
 // stallWatch decides, once a tick, whether a hardware run has stalled.
@@ -219,10 +224,8 @@ func countHLSSegments(path string) int {
 func (service *DeliveryService) superviseFFmpeg(ctx context.Context, arguments []string, watch ffmpegWatch) error {
 	commandCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	command := mediaexec.FFmpeg(commandCtx, service.config.FFmpegPath, arguments...)
-	command.Dir = watch.outputRoot
 	output := &boundedCommandOutput{}
-	command.Stdout, command.Stderr = output, output
+	var stdout, stderr io.Writer = output, output
 	var decodeErrors *hardwarestall.DecodeErrorWatch
 	if watch.hardware {
 		// A GPU decode error stops the run at the next tick
@@ -230,13 +233,38 @@ func (service *DeliveryService) superviseFFmpeg(ctx context.Context, arguments [
 		// diagnostics, and a watch reads one stream, so the two pipes'
 		// partial lines never interleave in it.
 		decodeErrors = hardwarestall.NewDecodeErrorWatch(output, nil)
-		command.Stderr = decodeErrors
+		stderr = decodeErrors
 	}
-	start := service.startCommand
-	if start == nil {
-		start = func(command *exec.Cmd) (*hardwarestall.Command, error) { return hardwarestall.Start(command, nil) }
+	var process *hardwarestall.Command
+	var err error
+	if watch.remote != nil {
+		if service.config.Remote == nil {
+			return errors.New("start remote FFmpeg HLS packaging: remote transcode pool is not configured")
+		}
+		slog.Info("running remote playback transcode", "worker", watch.remote.worker,
+			"executor", watch.remote.executor, "session_id", watch.session.ID)
+		process, err = service.config.Remote.Start(commandCtx, remotetranscode.Job{
+			Worker:    watch.remote.worker,
+			Arguments: arguments,
+			Source:    watch.remote.source,
+			Dir:       watch.outputRoot,
+			Outputs:   playbackRemoteOutputs,
+			Stdout:    stdout,
+			Stderr:    stderr,
+		})
+	} else {
+		if !watch.hardware && playbackStreamPlan(watch.session).Video.Action == transcode.ActionTranscode {
+			slog.Info("running local playback transcode", "executor", "software", "session_id", watch.session.ID)
+		}
+		command := mediaexec.FFmpeg(commandCtx, service.config.FFmpegPath, arguments...)
+		command.Dir = watch.outputRoot
+		command.Stdout, command.Stderr = stdout, stderr
+		start := service.startCommand
+		if start == nil {
+			start = func(command *exec.Cmd) (*hardwarestall.Command, error) { return hardwarestall.Start(command, nil) }
+		}
+		process, err = start(command)
 	}
-	process, err := start(command)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

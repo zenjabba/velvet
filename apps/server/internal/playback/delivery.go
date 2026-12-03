@@ -27,6 +27,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hardwarestall"
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
+	"github.com/Velvet-Project/velvet-server/internal/remotedevice"
 	"github.com/Velvet-Project/velvet-server/internal/storage"
 	"github.com/Velvet-Project/velvet-server/internal/timedactions"
 	"github.com/Velvet-Project/velvet-server/internal/transcode"
@@ -104,6 +105,9 @@ type DeliveryConfig struct {
 	// CPUDecodeReady reports whether a device passed its CPU-decode GPU-encode
 	// probe; nil means never.
 	CPUDecodeReady func(executor, selector string) bool
+	// Remote, when set, runs playback transcodes targeted at a remote worker
+	// (or software video transcodes when remote software encoding is enabled).
+	Remote RemoteRunner
 }
 
 type CapabilityResultRecorder interface {
@@ -1091,13 +1095,46 @@ func (service *DeliveryService) validateHLSPackage(ctx context.Context, root str
 // invokeFFmpegExecutor packages session with executor into outputRoot.
 func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input, outputRoot string,
 	session storage.PlaybackSession, executor string, decode decodeSite, publishers ...*packagePublisher) error {
+	return service.invokeFFmpegExecutorWithRemote(ctx, input, outputRoot, session, executor, decode, true, publishers...)
+}
+
+func (service *DeliveryService) invokeFFmpegExecutorWithRemote(ctx context.Context, input, outputRoot string,
+	session storage.PlaybackSession, executor string, decode decodeSite, allowRemote bool,
+	publishers ...*packagePublisher) error {
 	plan := playbackStreamPlan(session)
 	noteStageExecutor(outputRoot, executor)
-	softwareTranscode := executor == "software" && plan.Video.Action == transcode.ActionTranscode
+	videoTranscode := plan.Video.Action == transcode.ActionTranscode
+	softwareTranscode := executor == "software" && videoTranscode
+
+	deviceSelector := session.ExecutorDevice
+	modeSelector := session.ExecutorDevice
+	ffmpegInput := input
+	var remote *remoteRun
+	softwareThreads := service.softwareThreads()
+
+	if videoTranscode && executor != "software" {
+		if workerName, localSelector, isRemote := remotedevice.Split(session.ExecutorDevice); isRemote {
+			if service.config.Remote == nil {
+				return errors.New("remote transcode pool is not configured")
+			}
+			deviceSelector = localSelector
+			ffmpegInput = mediaexec.RemoteSourceInput
+			remote = &remoteRun{worker: workerName, executor: executor, source: input}
+		}
+	} else if softwareTranscode && allowRemote && service.config.Remote != nil {
+		if workerName, workerThreads, ok := service.config.Remote.SoftwareWorker(); ok {
+			if workerThreads > 0 {
+				softwareThreads = workerThreads
+			}
+			ffmpegInput = mediaexec.RemoteSourceInput
+			remote = &remoteRun{worker: workerName, executor: "software", source: input}
+		}
+	}
+
 	var decodeThreads, encodeThreads int
 	if softwareTranscode {
 		plan.ExpectedWidth, plan.ExpectedHeight, _ = softwareVRFrame(session, plan, service.softwareVRMaxWidth())
-		decodeThreads, encodeThreads = splitSoftwareThreads(service.softwareThreads())
+		decodeThreads, encodeThreads = splitSoftwareThreads(softwareThreads)
 	}
 	// Keep decoder surfaces on their device through scaling and encoding on
 	// every backend with a GPU scaler in this FFmpeg build (hwgraph
@@ -1105,8 +1142,8 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 	// conversion and tone mapping still require the software filter path,
 	// with the decode still on the GPU.
 	// A CPU-decoded graph is not Resident, so gpuScale is false for it.
-	cpuDecode := decode == decodeOnCPU && executor != "software" && plan.Video.Action == transcode.ActionTranscode
-	derived := session.ViewMode == string(ViewModeDerived2D) && plan.Video.Action == transcode.ActionTranscode
+	cpuDecode := decode == decodeOnCPU && executor != "software" && videoTranscode
+	derived := session.ViewMode == string(ViewModeDerived2D) && videoTranscode
 	var view transcode.Derived2DView
 	if derived {
 		var err error
@@ -1114,9 +1151,9 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 			return err
 		}
 	}
-	graph := service.playbackGraph(executor, session.ExecutorDevice, plan.Video.SourceCodec, decode,
+	graph := service.playbackGraph(executor, deviceSelector, plan.Video.SourceCodec, decode,
 		view.SourceWidth(), view.SourceHeight())
-	gpuScale := graph.Resident() && plan.Video.Action == transcode.ActionTranscode &&
+	gpuScale := graph.Resident() && videoTranscode &&
 		!derived && !plan.ToneMapHDR &&
 		plan.ExpectedWidth > 0 && plan.ExpectedHeight > 0
 	// A derived 2D view crops (and shrinks) its region on the GPU, so only
@@ -1127,12 +1164,12 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 	}
 	gpuFrames := gpuScale || executor == "vaapi"
 	arguments := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
-	if plan.Video.Action == transcode.ActionTranscode {
+	if videoTranscode {
 		if cpuDecode {
 			arguments = append(arguments, "-threads", strconv.Itoa(service.softwareThreads()))
 			arguments = append(arguments, graph.EncodeDeviceArgs()...)
 		} else {
-			decodeArgs, err := transcode.HardwareDecodeArgsFor(executor, session.ExecutorDevice, plan.Video.SourceCodec)
+			decodeArgs, err := transcode.HardwareDecodeArgsFor(executor, deviceSelector, plan.Video.SourceCodec)
 			if err != nil {
 				return err
 			}
@@ -1169,7 +1206,7 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 			// below keeps the source timestamps, so segments carry scene time.
 			arguments = append(arguments, "-ss", startSeconds(startMS))
 		}
-		arguments = append(arguments, "-i", input, "-map", "0:v:0")
+		arguments = append(arguments, "-i", ffmpegInput, "-map", "0:v:0")
 		if plan.Audio.Action != transcode.ActionOmit {
 			arguments = append(arguments, "-map", "0:a:0")
 		}
@@ -1219,8 +1256,8 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 			if len(filters) > 0 {
 				arguments = append(arguments, "-vf", strings.Join(filters, ","))
 			}
-			videoEncoder, extraEncoderArguments, err := transcode.VideoEncoder(executor, session.ExecutorDevice, true,
-				service.encodeMode(executor, session.ExecutorDevice))
+			videoEncoder, extraEncoderArguments, err := transcode.VideoEncoder(executor, deviceSelector, true,
+				service.encodeMode(executor, modeSelector))
 			if err != nil {
 				return nil, err
 			}
@@ -1274,8 +1311,8 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 		return append(arguments, "-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", "segment-%06d.m4s",
 			"media.m3u8"), nil
 	}
-	watch := ffmpegWatch{hardware: executor != "software" && plan.Video.Action == transcode.ActionTranscode,
-		outputRoot: outputRoot, session: session}
+	watch := ffmpegWatch{hardware: executor != "software" && videoTranscode,
+		outputRoot: outputRoot, session: session, remote: remote}
 	if len(publishers) > 0 && publishers[0] != nil {
 		watch.publisher = publishers[0]
 		watch.publisher.resetUnpublished()
@@ -1283,14 +1320,31 @@ func (service *DeliveryService) invokeFFmpegExecutor(ctx context.Context, input,
 			return err
 		}
 	}
+	var runErr error
 	if vod != nil {
-		return service.runVOD(ctx, watch, build)
+		runErr = service.runVOD(ctx, watch, build)
+	} else {
+		arguments, err := build(0)
+		if err != nil {
+			return err
+		}
+		runErr = service.superviseFFmpeg(ctx, arguments, watch)
 	}
-	arguments, err := build(0)
-	if err != nil {
-		return err
+	if runErr != nil && softwareTranscode && remote != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if watch.publisher != nil && watch.publisher.started {
+			return fmt.Errorf("%w: %w", ErrRestartRequired, runErr)
+		}
+		slog.Warn("remote software playback transcode failed before publication; retrying locally",
+			"worker", remote.worker, "session_id", session.ID, "error", runErr)
+		if err := clearPlaybackStage(outputRoot); err != nil {
+			return err
+		}
+		return service.invokeFFmpegExecutorWithRemote(ctx, input, outputRoot, session, "software", decodeOnDevice, false, publishers...)
 	}
-	return service.superviseFFmpeg(ctx, arguments, watch)
+	return runErr
 }
 
 // encodeMode is the proven encoder mode of executor's device, "" (the
