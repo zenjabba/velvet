@@ -1,4 +1,4 @@
-package remotetranscode
+package remotetranscodeconfig
 
 import (
 	"os"
@@ -6,6 +6,29 @@ import (
 	"strings"
 	"testing"
 )
+
+const (
+	testWorkerKeyA = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	testWorkerKeyB = "fedcba9876543210fedcba9876543210fedcba9876543210"
+)
+
+func TestServerConfigRejectsSharedKeys(t *testing.T) {
+	cfg := ServerConfig{Workers: []WorkerEndpoint{
+		{Name: "gpu1", URL: "http://192.0.2.20:8090", Key: []byte(testWorkerKeyA)},
+		{Name: "gpu2", URL: "http://192.0.2.21:8090", Key: []byte(testWorkerKeyA)},
+	}}
+	err := cfg.Validate()
+	if err == nil || !strings.Contains(err.Error(), "share a key") {
+		t.Fatalf("shared key error = %v", err)
+	}
+	if strings.Contains(err.Error(), testWorkerKeyA) {
+		t.Fatal("shared key error includes the key")
+	}
+	cfg.Workers[1].Key = []byte(testWorkerKeyB)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("distinct keys rejected: %v", err)
+	}
+}
 
 func clearServerRemoteEnv(t *testing.T) {
 	t.Helper()

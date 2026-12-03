@@ -1,4 +1,9 @@
-package remotetranscode
+// Package remotetranscodeconfig reads and validates the environment configuration of remote
+// transcoding: the server's worker list, keys and source listener (VELVET_REMOTE_TRANSCODE_*)
+// and a transcode worker's own settings (VELVET_TRANSCODE_WORKER_*). It is separate from
+// package remotetranscode so that package config can load it without importing the worker
+// runtime and, through it, generatedassets, which imports config.
+package remotetranscodeconfig
 
 import (
 	"crypto/tls"
@@ -19,6 +24,10 @@ import (
 )
 
 const (
+	// MinKeyLength is the minimum accepted pre-shared key length after trimming
+	// surrounding whitespace.
+	MinKeyLength = 32
+
 	DefaultSourceAddr    = ":8091"
 	DefaultWorkerAddr    = ":8090"
 	DefaultWorkerMaxJobs = 4
@@ -153,7 +162,14 @@ func (cfg ServerConfig) Validate() error {
 		return nil
 	}
 	seen := make(map[string]bool, len(cfg.Workers))
+	keyOwners := make(map[string]string, len(cfg.Workers))
 	for _, worker := range cfg.Workers {
+		// The key is what proves a worker's name: two workers holding one key
+		// could each act as the other, and use the other's source grants.
+		if other, shared := keyOwners[string(worker.Key)]; shared {
+			return fmt.Errorf("remote transcode workers %q and %q share a key; give each worker its own", other, worker.Name)
+		}
+		keyOwners[string(worker.Key)] = worker.Name
 		if !remotedevice.ValidWorkerName(worker.Name) {
 			return fmt.Errorf("VELVET_REMOTE_TRANSCODE_WORKERS contains an invalid worker name %q", worker.Name)
 		}
@@ -161,7 +177,7 @@ func (cfg ServerConfig) Validate() error {
 			return fmt.Errorf("VELVET_REMOTE_TRANSCODE_WORKERS contains duplicate worker %q", worker.Name)
 		}
 		seen[worker.Name] = true
-		if _, err := normalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", worker.URL); err != nil {
+		if _, err := NormalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", worker.URL); err != nil {
 			return err
 		}
 		if len(worker.Key) < MinKeyLength {
@@ -222,7 +238,7 @@ func LoadWorkerConfigFromEnv() (WorkerConfig, error) {
 	if rawServerURL == "" {
 		return WorkerConfig{}, errors.New("VELVET_TRANSCODE_WORKER_SERVER_URL is required")
 	}
-	serverURL, err := normalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", rawServerURL)
+	serverURL, err := NormalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", rawServerURL)
 	if err != nil {
 		return WorkerConfig{}, err
 	}
@@ -303,7 +319,7 @@ func (cfg WorkerConfig) Validate() error {
 	if err := validateListenAddr("VELVET_TRANSCODE_WORKER_ADDR", addr); err != nil {
 		return err
 	}
-	if _, err := normalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", cfg.ServerURL); err != nil {
+	if _, err := NormalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", cfg.ServerURL); err != nil {
 		return err
 	}
 	cleanedScratch := filepath.Clean(strings.TrimSpace(cfg.ScratchDir))
@@ -350,7 +366,7 @@ func parseWorkerList(raw string) ([]WorkerEndpoint, error) {
 		if seen[name] {
 			return nil, fmt.Errorf("VELVET_REMOTE_TRANSCODE_WORKERS contains duplicate worker %q", name)
 		}
-		normalized, err := normalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", rawURL)
+		normalized, err := NormalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", rawURL)
 		if err != nil {
 			return nil, err
 		}
@@ -360,7 +376,7 @@ func parseWorkerList(raw string) ([]WorkerEndpoint, error) {
 	return workers, nil
 }
 
-func normalizeBaseURL(variable, raw string) (string, error) {
+func NormalizeBaseURL(variable, raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	parsed, err := url.Parse(raw)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
@@ -518,7 +534,7 @@ func loadRootCAs(variable, path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
-func clientTLSConfig(variable, caFile string) (*tls.Config, error) {
+func ClientTLSConfig(variable, caFile string) (*tls.Config, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caFile != "" {
 		pool, err := loadRootCAs(variable, caFile)

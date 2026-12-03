@@ -13,15 +13,57 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 type sourceRegistration struct {
 	worker  string
 	jobID   string
 	path    string
-	size    int64
-	modTime time.Time
+	info    os.FileInfo // the file as registered: its identity, size and modification time
 	expires time.Time
+	// ended closes when the grant is revoked or found expired, ending the
+	// reads already in flight as well as refusing new ones.
+	ended chan struct{}
+}
+
+// errGrantEnded stops a source read whose grant was revoked or expired.
+var errGrantEnded = errors.New("remote transcode source grant ended")
+
+// grantReader serves a registered file only while its grant lasts: a read
+// that started before the run ended must not continue after it.
+type grantReader struct {
+	file    *os.File
+	ended   <-chan struct{}
+	expires time.Time
+	now     func() time.Time
+}
+
+func (reader *grantReader) live() error {
+	select {
+	case <-reader.ended:
+		return errGrantEnded
+	default:
+	}
+	if !reader.now().Before(reader.expires) {
+		return errGrantEnded
+	}
+	return nil
+}
+
+func (reader *grantReader) Read(buffer []byte) (int, error) {
+	if err := reader.live(); err != nil {
+		return 0, err
+	}
+	return reader.file.Read(buffer)
+}
+
+func (reader *grantReader) Seek(offset int64, whence int) (int64, error) {
+	if err := reader.live(); err != nil {
+		return 0, err
+	}
+	return reader.file.Seek(offset, whence)
 }
 
 // SourceRegistry holds active, per-job source file grants served to transcode
@@ -65,24 +107,36 @@ func (registry *SourceRegistry) Register(sourceID, worker, jobID, path string, e
 	defer registry.mu.Unlock()
 	for id, entry := range registry.entries {
 		if !now.Before(entry.expires) {
-			delete(registry.entries, id)
+			registry.endLocked(id, entry)
 		}
+	}
+	if prior, exists := registry.entries[sourceID]; exists {
+		registry.endLocked(sourceID, prior)
 	}
 	registry.entries[sourceID] = sourceRegistration{
 		worker:  worker,
 		jobID:   jobID,
 		path:    path,
-		size:    info.Size(),
-		modTime: info.ModTime(),
+		info:    info,
 		expires: expires,
+		ended:   make(chan struct{}),
 	}
 	return nil
 }
 
-// Revoke removes sourceID immediately so subsequent worker requests return 404.
+// endLocked removes a grant and ends the reads in flight under it.
+func (registry *SourceRegistry) endLocked(sourceID string, entry sourceRegistration) {
+	delete(registry.entries, sourceID)
+	close(entry.ended)
+}
+
+// Revoke removes sourceID immediately: later worker requests return 404, and
+// reads already in flight stop.
 func (registry *SourceRegistry) Revoke(sourceID string) {
 	registry.mu.Lock()
-	delete(registry.entries, sourceID)
+	if entry, ok := registry.entries[sourceID]; ok {
+		registry.endLocked(sourceID, entry)
+	}
 	registry.mu.Unlock()
 }
 
@@ -94,7 +148,7 @@ func (registry *SourceRegistry) lookup(sourceID, worker string, now time.Time) (
 		return sourceRegistration{}, false
 	}
 	if !now.Before(entry.expires) {
-		delete(registry.entries, sourceID)
+		registry.endLocked(sourceID, entry)
 		return sourceRegistration{}, false
 	}
 	if entry.worker != worker {
@@ -117,6 +171,15 @@ func SourceHandler(registry *SourceRegistry, auth *Authenticator) http.Handler {
 			writer.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		key, hasKey := auth.Key(worker)
+		if !hasKey {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// Every response to an authenticated request carries the proof, so the
+		// worker's relay can tell a real 404 (grant ended) from a forged one.
+		writer.Header().Set(ProofHeader, ComputeProof(key, ProofServerResponse, nonce))
+		writer.Header().Set("Cache-Control", "no-store")
 		sourceID := strings.TrimPrefix(request.URL.Path, "/v1/source/")
 		if sourceID == "" || strings.Contains(sourceID, "/") {
 			writer.WriteHeader(http.StatusNotFound)
@@ -134,19 +197,14 @@ func SourceHandler(registry *SourceRegistry, auth *Authenticator) http.Handler {
 		}
 		defer file.Close()
 		info, err := file.Stat()
-		if err != nil || !info.Mode().IsRegular() || info.Size() != entry.size || !info.ModTime().Equal(entry.modTime) {
+		if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, entry.info) ||
+			info.Size() != entry.info.Size() || !info.ModTime().Equal(entry.info.ModTime()) {
 			slog.Warn("remote transcode source changed after registration", "worker", worker)
 			writer.WriteHeader(http.StatusNotFound)
 			return
 		}
-		key, hasKey := auth.Key(worker)
-		if !hasKey {
-			writer.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		writer.Header().Set("Cache-Control", "no-store")
-		writer.Header().Set(ProofHeader, ComputeProof(key, ProofServerResponse, nonce))
-		http.ServeContent(writer, request, filepath.Base(entry.path), entry.modTime, file)
+		source := &grantReader{file: file, ended: entry.ended, expires: entry.expires, now: registry.clock}
+		http.ServeContent(writer, request, filepath.Base(entry.path), entry.info.ModTime(), source)
 	})
 	return mux
 }
@@ -162,7 +220,7 @@ type SourceServer struct {
 // StartSourceServer binds addr and begins serving registered sources.
 func StartSourceServer(addr, certFile, keyFile string, registry *SourceRegistry, auth *Authenticator) (*SourceServer, error) {
 	if addr == "" {
-		addr = DefaultSourceAddr
+		addr = remotetranscodeconfig.DefaultSourceAddr
 	}
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaruntime"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 type fakeCapsWorker struct {
@@ -107,8 +108,8 @@ func TestPoolAcceptanceRejectionEncodersCapacityAndRecovery(t *testing.T) {
 	srv2 := httptest.NewServer(w2.handler("gpu2"))
 	defer srv2.Close()
 
-	pool, err := NewPool(ServerConfig{
-		Workers: []WorkerEndpoint{
+	pool, err := NewPool(remotetranscodeconfig.ServerConfig{
+		Workers: []remotetranscodeconfig.WorkerEndpoint{
 			{Name: "gpu1", URL: srv1.URL, Key: []byte(testWorkerKeyA)},
 			{Name: "gpu2", URL: srv2.URL, Key: []byte(testWorkerKeyB)},
 		},

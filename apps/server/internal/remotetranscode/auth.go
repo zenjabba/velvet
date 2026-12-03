@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Velvet-Project/velvet-server/internal/remotedevice"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 const (
@@ -34,9 +35,8 @@ const (
 	ProofWorkerResponse = "worker-response"
 	ProofServerResponse = "server-response"
 
-	// MinKeyLength is the minimum accepted pre-shared key length after trimming
-	// surrounding whitespace.
-	MinKeyLength = 32
+	// MinKeyLength is the minimum accepted pre-shared key length.
+	MinKeyLength = remotetranscodeconfig.MinKeyLength
 
 	maxClockSkew          = 120 * time.Second
 	replayTTL             = 5 * time.Minute
@@ -44,10 +44,13 @@ const (
 	nonceBytes            = 16
 )
 
-func canonicalRequestText(direction, method, requestURI, ts, nonce string, body []byte) string {
+// canonicalRequestText is what a request signature covers. The worker name is
+// part of it, so a signature proves the name it claims and not only a key.
+func canonicalRequestText(worker, direction, method, requestURI, ts, nonce string, body []byte) string {
 	digest := sha256.Sum256(body)
 	return strings.Join([]string{
 		authVersion,
+		worker,
 		direction,
 		method,
 		requestURI,
@@ -78,7 +81,7 @@ func SignRequest(request *http.Request, worker string, key []byte, direction str
 	}
 	nonce := base64.RawURLEncoding.EncodeToString(rawNonce[:])
 	ts := strconv.FormatInt(now.Unix(), 10)
-	text := canonicalRequestText(direction, request.Method, request.URL.RequestURI(), ts, nonce, body)
+	text := canonicalRequestText(worker, direction, request.Method, request.URL.RequestURI(), ts, nonce, body)
 	sig := base64.RawURLEncoding.EncodeToString(computeHMAC(key, text))
 	request.Header.Set("Authorization", fmt.Sprintf("%s key=%s,ts=%s,nonce=%s,sig=%s",
 		authScheme, worker, ts, nonce, sig))
@@ -238,7 +241,7 @@ func (auth *Authenticator) VerifyRequest(request *http.Request, direction string
 	if !exists || len(key) < MinKeyLength {
 		return "", "", false
 	}
-	text := canonicalRequestText(direction, request.Method, request.URL.RequestURI(), tsText, nonce, body)
+	text := canonicalRequestText(worker, direction, request.Method, request.URL.RequestURI(), tsText, nonce, body)
 	expected := computeHMAC(key, text)
 	if !hmac.Equal(sig, expected) {
 		return "", "", false

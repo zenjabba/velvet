@@ -253,7 +253,9 @@ func (service *DeliveryService) superviseFFmpeg(ctx context.Context, arguments [
 			Stderr:    stderr,
 		})
 	} else {
-		if !watch.hardware && playbackStreamPlan(watch.session).Video.Action == transcode.ActionTranscode {
+		// With remote workers configured, say where a software transcode ran.
+		if service.config.Remote != nil && !watch.hardware &&
+			playbackStreamPlan(watch.session).Video.Action == transcode.ActionTranscode {
 			slog.Info("running local playback transcode", "executor", "software", "session_id", watch.session.ID)
 		}
 		command := mediaexec.FFmpeg(commandCtx, service.config.FFmpegPath, arguments...)

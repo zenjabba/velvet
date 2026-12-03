@@ -13,6 +13,25 @@ const (
 	testWorkerKeyB = "fedcba9876543210fedcba9876543210fedcba9876543210"
 )
 
+// A signature proves the worker name it was made for, even where two names
+// were given the same key.
+func TestAuthSignatureBindsWorkerName(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	auth := NewAuthenticator(map[string][]byte{
+		"gpu1": []byte(testWorkerKeyA),
+		"gpu2": []byte(testWorkerKeyA),
+	})
+	auth.now = func() time.Time { return now }
+	req := httptest.NewRequest(http.MethodGet, "http://server.example/v1/source/x", nil)
+	if _, err := SignRequest(req, "gpu1", []byte(testWorkerKeyA), DirWorkerToServer, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", strings.Replace(req.Header.Get("Authorization"), "key=gpu1,", "key=gpu2,", 1))
+	if worker, _, ok := auth.VerifyRequest(req, DirWorkerToServer, nil); ok {
+		t.Fatalf("signature made for gpu1 verified as %q", worker)
+	}
+}
+
 func TestAuthSignVerifyAndRejections(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	auth := NewAuthenticator(map[string][]byte{

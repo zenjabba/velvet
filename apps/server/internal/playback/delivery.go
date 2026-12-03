@@ -1329,6 +1329,13 @@ func (service *DeliveryService) invokeFFmpegExecutorWithRemote(ctx context.Conte
 			return err
 		}
 		runErr = service.superviseFFmpeg(ctx, arguments, watch)
+		// A worker that exits 0 with a package that fails validation is a
+		// failed remote run: while nothing is published, it is retried locally
+		// below. (An on-demand run's package is validated as it publishes.)
+		if runErr == nil && softwareTranscode && remote != nil &&
+			(watch.publisher == nil || !watch.publisher.started) {
+			runErr = service.validateHLSPackage(ctx, outputRoot, session, 0)
+		}
 	}
 	if runErr != nil && softwareTranscode && remote != nil {
 		if ctx.Err() != nil {

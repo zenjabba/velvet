@@ -17,7 +17,7 @@ const (
 	ProtocolVersion = 1
 
 	// Request and frame bounds.
-	MaxJobRequestBytes  = 1 << 20   // 1 MiB
+	MaxJobRequestBytes  = 1 << 20 // 1 MiB
 	MaxJobArguments     = 512
 	MaxJobArgumentBytes = 8 << 10   // 8 KiB
 	MaxStreamChunkBytes = 64 << 10  // 64 KiB

@@ -20,7 +20,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/personalizationpin"
 	"github.com/Velvet-Project/velvet-server/internal/pluginsources"
-	"github.com/Velvet-Project/velvet-server/internal/remotetranscode"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 const (
@@ -259,7 +259,7 @@ type Config struct {
 	WebGatewayPeers []string
 	// RemoteTranscode configures optional remote GPU transcode workers
 	// (VELVET_REMOTE_TRANSCODE_*). Empty disables remote transcoding.
-	RemoteTranscode remotetranscode.ServerConfig
+	RemoteTranscode remotetranscodeconfig.ServerConfig
 }
 
 func Load() (Config, error) {
@@ -500,7 +500,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	remoteTranscode, err := remotetranscode.LoadServerConfigFromEnv()
+	remoteTranscode, err := remotetranscodeconfig.LoadServerConfigFromEnv()
 	if err != nil {
 		return Config{}, err
 	}

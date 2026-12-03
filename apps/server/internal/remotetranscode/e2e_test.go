@@ -20,6 +20,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/buildinfo"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
 	"github.com/Velvet-Project/velvet-server/internal/mediaruntime"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 func testMediaTool(t *testing.T, env, fallback string) string {
@@ -87,7 +88,7 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 	defer sourceServer.Close()
 
 	scratchDir := t.TempDir()
-	worker, err := NewWorker(context.Background(), WorkerConfig{
+	worker, err := NewWorker(context.Background(), remotetranscodeconfig.WorkerConfig{
 		Name:            "gpu1",
 		Key:             key,
 		Addr:            "127.0.0.1:0",
@@ -113,8 +114,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 	workerSrv := httptest.NewServer(worker.Handler())
 	defer workerSrv.Close()
 
-	pool, err := NewPool(ServerConfig{
-		Workers: []WorkerEndpoint{{Name: "gpu1", URL: workerSrv.URL, Key: key}},
+	pool, err := NewPool(remotetranscodeconfig.ServerConfig{
+		Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: workerSrv.URL, Key: key}},
 	}, registry, func() mediaruntime.Identity { return serverIdentity }, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -299,7 +300,7 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 		defer capServer.Close()
 
 		cancelScratch := t.TempDir()
-		cancelWorker, err := NewWorker(context.Background(), WorkerConfig{
+		cancelWorker, err := NewWorker(context.Background(), remotetranscodeconfig.WorkerConfig{
 			Name: "gpu1", Key: key, Addr: "127.0.0.1:0", ServerURL: capServer.URL,
 			ScratchDir: cancelScratch, MaxJobs: 2, FFmpegPath: ffmpeg, FFprobePath: ffprobe,
 			SoftwareThreads: 2, LogLevel: "info",
@@ -312,8 +313,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 		cancelWorkerSrv := httptest.NewServer(cancelWorker.Handler())
 		defer cancelWorkerSrv.Close()
 
-		cancelPool, err := NewPool(ServerConfig{
-			Workers: []WorkerEndpoint{{Name: "gpu1", URL: cancelWorkerSrv.URL, Key: key}},
+		cancelPool, err := NewPool(remotetranscodeconfig.ServerConfig{
+			Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: cancelWorkerSrv.URL, Key: key}},
 		}, capRegistry, func() mediaruntime.Identity { return serverIdentity }, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -396,7 +397,7 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 
 	t.Run("dropped worker connection ends run and marks worker down", func(t *testing.T) {
 		dropScratch := t.TempDir()
-		dropWorker, err := NewWorker(context.Background(), WorkerConfig{
+		dropWorker, err := NewWorker(context.Background(), remotetranscodeconfig.WorkerConfig{
 			Name: "gpu1", Key: key, Addr: "127.0.0.1:0", ServerURL: "http://" + sourceServer.Addr(),
 			ScratchDir: dropScratch, MaxJobs: 2, FFmpegPath: ffmpeg, FFprobePath: ffprobe,
 			SoftwareThreads: 2, LogLevel: "info",
@@ -409,8 +410,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 		_ = dropWorker.WaitReady(readyCtx)
 		dropSrv := httptest.NewServer(dropWorker.Handler())
 
-		dropPool, err := NewPool(ServerConfig{
-			Workers: []WorkerEndpoint{{Name: "gpu1", URL: dropSrv.URL, Key: key}},
+		dropPool, err := NewPool(remotetranscodeconfig.ServerConfig{
+			Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: dropSrv.URL, Key: key}},
 		}, registry, func() mediaruntime.Identity { return serverIdentity }, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -468,8 +469,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 			silentSrv.Close()
 		}()
 
-		silentPool, err := NewPool(ServerConfig{
-			Workers: []WorkerEndpoint{{Name: "gpu1", URL: silentSrv.URL, Key: key}},
+		silentPool, err := NewPool(remotetranscodeconfig.ServerConfig{
+			Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: silentSrv.URL, Key: key}},
 		}, NewSourceRegistry(), func() mediaruntime.Identity { return serverIdentity }, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -505,8 +506,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 		closedAddr := ln.Addr().String()
 		_ = ln.Close()
 
-		downPool, err := NewPool(ServerConfig{
-			Workers: []WorkerEndpoint{{Name: "gpu1", URL: "http://" + closedAddr, Key: key}},
+		downPool, err := NewPool(remotetranscodeconfig.ServerConfig{
+			Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: "http://" + closedAddr, Key: key}},
 		}, NewSourceRegistry(), func() mediaruntime.Identity { return serverIdentity }, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -534,8 +535,8 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 		}))
 		defer impostor.Close()
 
-		impostorPool, err := NewPool(ServerConfig{
-			Workers: []WorkerEndpoint{{Name: "gpu1", URL: impostor.URL, Key: key}},
+		impostorPool, err := NewPool(remotetranscodeconfig.ServerConfig{
+			Workers: []remotetranscodeconfig.WorkerEndpoint{{Name: "gpu1", URL: impostor.URL, Key: key}},
 		}, NewSourceRegistry(), func() mediaruntime.Identity { return serverIdentity }, nil)
 		if err != nil {
 			t.Fatal(err)

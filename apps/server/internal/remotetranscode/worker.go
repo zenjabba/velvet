@@ -27,10 +27,19 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/buildinfo"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
 	"github.com/Velvet-Project/velvet-server/internal/mediaruntime"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 const (
 	workerWatchInterval = 50 * time.Millisecond
+
+	// jobRequestReadTimeout bounds reading a job request body, which happens
+	// before the request is authenticated.
+	jobRequestReadTimeout = 30 * time.Second
+	// frameWriteTimeout bounds writing one frame to the server (a file frame is
+	// at most MaxFileFrameBytes). A server that stops reading then frees the
+	// job slot, its scratch files and FFmpeg instead of holding them forever.
+	frameWriteTimeout = 2 * time.Minute
 )
 
 var workerHLSMapURI = regexp.MustCompile(`URI="([^"]+)"`)
@@ -39,7 +48,7 @@ var workerHLSMapURI = regexp.MustCompile(`URI="([^"]+)"`)
 // host, reading media sources through its loopback Relay and streaming output
 // files back as frames.
 type Worker struct {
-	cfg               WorkerConfig
+	cfg               remotetranscodeconfig.WorkerConfig
 	version           string
 	runtimeInfo       RuntimeInfo
 	prober            *WorkerProber
@@ -60,7 +69,7 @@ type Worker struct {
 // NewWorker initializes a transcode worker: sweeps stale scratch directories,
 // identifies local FFmpeg, starts the loopback source relay, and launches
 // background hardware graph probes.
-func NewWorker(ctx context.Context, cfg WorkerConfig) (*Worker, error) {
+func NewWorker(ctx context.Context, cfg remotetranscodeconfig.WorkerConfig) (*Worker, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -161,7 +170,7 @@ func (worker *Worker) Close() error {
 // RunWorker loads worker configuration from the environment, runs the worker
 // HTTP(S) server, and shuts down cleanly on SIGTERM/SIGINT.
 func RunWorker() error {
-	cfg, err := LoadWorkerConfigFromEnv()
+	cfg, err := remotetranscodeconfig.LoadWorkerConfigFromEnv()
 	if err != nil {
 		return err
 	}
@@ -357,7 +366,10 @@ func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Reque
 		writer.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	controller := http.NewResponseController(writer)
+	_ = controller.SetReadDeadline(time.Now().Add(jobRequestReadTimeout))
 	body, err := io.ReadAll(io.LimitReader(request.Body, MaxJobRequestBytes+1))
+	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
 		writeJSONError(writer, http.StatusBadRequest, "could not read request body")
 		return
@@ -454,6 +466,7 @@ func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Reque
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdoutPipe.Close()
 		writeJSONError(writer, http.StatusInternalServerError, "could not create stderr pipe")
 		return
 	}
@@ -474,7 +487,7 @@ func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Reque
 		flusher.Flush()
 	}
 
-	streamWriter := newJobStreamWriter(writer, flusher, worker.heartbeatInterval, cancelJob)
+	streamWriter := newJobStreamWriter(writer, flusher, controller.SetWriteDeadline, worker.heartbeatInterval, cancelJob)
 
 	var pipesWG sync.WaitGroup
 	pipesWG.Add(2)
@@ -534,6 +547,9 @@ func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Reque
 		_ = streamWriter.sendExit(exitPayload)
 	}
 	streamWriter.close()
+	// The server sets no per-request write deadline (WriteTimeout is 0), so
+	// clear ours before the connection is reused for another request.
+	_ = controller.SetWriteDeadline(time.Time{})
 }
 
 func buildExitPayload(waitErr, watchErr error) ExitPayload {
@@ -569,8 +585,8 @@ type jobStreamWriter struct {
 	cancelJob context.CancelFunc
 }
 
-func newJobStreamWriter(writer http.ResponseWriter, flusher http.Flusher, heartbeat time.Duration,
-	cancelJob context.CancelFunc) *jobStreamWriter {
+func newJobStreamWriter(writer http.ResponseWriter, flusher http.Flusher, setWriteDeadline func(time.Time) error,
+	heartbeat time.Duration, cancelJob context.CancelFunc) *jobStreamWriter {
 	if heartbeat <= 0 {
 		heartbeat = DefaultHeartbeatInterval
 	}
@@ -580,7 +596,7 @@ func newJobStreamWriter(writer http.ResponseWriter, flusher http.Flusher, heartb
 		failedCh:  make(chan struct{}),
 		cancelJob: cancelJob,
 	}
-	go sw.loop(writer, flusher, heartbeat)
+	go sw.loop(writer, flusher, setWriteDeadline, heartbeat)
 	return sw
 }
 
@@ -606,8 +622,14 @@ func (sw *jobStreamWriter) hasFailed() bool {
 	}
 }
 
-func (sw *jobStreamWriter) loop(writer http.ResponseWriter, flusher http.Flusher, heartbeat time.Duration) {
+func (sw *jobStreamWriter) loop(writer http.ResponseWriter, flusher http.Flusher,
+	setWriteDeadline func(time.Time) error, heartbeat time.Duration) {
 	defer close(sw.done)
+	beginWrite := func() {
+		if setWriteDeadline != nil {
+			_ = setWriteDeadline(time.Now().Add(frameWriteTimeout))
+		}
+	}
 	timer := time.NewTimer(heartbeat)
 	defer timer.Stop()
 	resetTimer := func() {
@@ -635,6 +657,7 @@ func (sw *jobStreamWriter) loop(writer http.ResponseWriter, flusher http.Flusher
 				}
 				continue
 			}
+			beginWrite()
 			var err error
 			switch frame.kind {
 			case FrameFile:
@@ -663,6 +686,7 @@ func (sw *jobStreamWriter) loop(writer http.ResponseWriter, flusher http.Flusher
 			if writeFailed {
 				continue
 			}
+			beginWrite()
 			if err := WriteFrame(writer, FrameHeartbeat, nil); err != nil {
 				writeFailed = true
 				sw.markFailed()

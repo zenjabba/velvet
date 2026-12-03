@@ -17,6 +17,7 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaruntime"
 	"github.com/Velvet-Project/velvet-server/internal/remotedevice"
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 const (
@@ -48,7 +49,7 @@ type workerEntry struct {
 // Pool tracks configured remote transcode workers, polls their capabilities,
 // exposes their eligible playback encoders, and starts remote jobs.
 type Pool struct {
-	cfg        ServerConfig
+	cfg        remotetranscodeconfig.ServerConfig
 	sources    *SourceRegistry
 	identity   func() mediaruntime.Identity
 	graphBuild func() hwgraph.Build
@@ -65,8 +66,8 @@ type Pool struct {
 	pollDone   chan struct{}
 }
 
-// NewPool creates a Pool from a validated ServerConfig.
-func NewPool(cfg ServerConfig, sources *SourceRegistry, identity func() mediaruntime.Identity,
+// NewPool creates a Pool from a validated remotetranscodeconfig.ServerConfig.
+func NewPool(cfg remotetranscodeconfig.ServerConfig, sources *SourceRegistry, identity func() mediaruntime.Identity,
 	graphBuild func() hwgraph.Build) (*Pool, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -74,7 +75,7 @@ func NewPool(cfg ServerConfig, sources *SourceRegistry, identity func() mediarun
 	if sources == nil {
 		sources = NewSourceRegistry()
 	}
-	tlsCfg, err := clientTLSConfig("VELVET_REMOTE_TRANSCODE_CA_FILE", cfg.CAFile)
+	tlsCfg, err := remotetranscodeconfig.ClientTLSConfig("VELVET_REMOTE_TRANSCODE_CA_FILE", cfg.CAFile)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +106,7 @@ func NewPool(cfg ServerConfig, sources *SourceRegistry, identity func() mediarun
 		now:        time.Now,
 	}
 	for _, endpoint := range cfg.Workers {
-		normalized, _ := normalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", endpoint.URL)
+		normalized, _ := remotetranscodeconfig.NormalizeBaseURL("VELVET_REMOTE_TRANSCODE_WORKERS", endpoint.URL)
 		entry := &workerEntry{
 			name: endpoint.Name,
 			url:  normalized,

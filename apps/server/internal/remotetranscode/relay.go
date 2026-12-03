@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
 )
 
 const (
@@ -43,11 +45,11 @@ type Relay struct {
 
 // StartRelay starts a loopback source relay listening on 127.0.0.1:0.
 func StartRelay(workerName string, key []byte, serverURL, caFile string) (*Relay, error) {
-	normalized, err := normalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", serverURL)
+	normalized, err := remotetranscodeconfig.NormalizeBaseURL("VELVET_TRANSCODE_WORKER_SERVER_URL", serverURL)
 	if err != nil {
 		return nil, err
 	}
-	tlsCfg, err := clientTLSConfig("VELVET_TRANSCODE_WORKER_CA_FILE", caFile)
+	tlsCfg, err := remotetranscodeconfig.ClientTLSConfig("VELVET_TRANSCODE_WORKER_CA_FILE", caFile)
 	if err != nil {
 		return nil, err
 	}
@@ -248,8 +250,12 @@ func (relay *Relay) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 		_ = currentBody.Close()
 		currentBody = nil
 
-		if resumeDeadline.IsZero() {
-			resumeDeadline = relay.clock().Add(relay.resumeWindow)
+		// The resume budget is per burst of failures, not per response: FFmpeg
+		// reads a whole film through one response, so a drop long after the
+		// last burst ended starts a new budget instead of failing the stream.
+		if now := relay.clock(); resumeDeadline.IsZero() || now.After(resumeDeadline) {
+			resumeDeadline = now.Add(relay.resumeWindow)
+			resumes = 0
 		}
 
 		resumed, nextBody := relay.resumeUpstream(

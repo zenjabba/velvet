@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -262,6 +263,19 @@ func placeFile(ctx context.Context, dir, name string, outputs *regexp.Regexp, co
 	}
 	if contentLen < 0 || contentLen > MaxFileFrameBytes {
 		return fmt.Errorf("%w: file exceeds size limit", errPlacementRejected)
+	}
+	if strings.HasSuffix(name, ".m3u8") {
+		if contentLen > MaxPlaylistBytes {
+			return fmt.Errorf("%w: playlist %q exceeds %d bytes", errPlacementRejected, name, MaxPlaylistBytes)
+		}
+		playlist := make([]byte, contentLen)
+		if _, err := io.ReadFull(body, playlist); err != nil {
+			return fmt.Errorf("read remote playlist %q: %w", name, err)
+		}
+		if err := validateRemotePlaylist(playlist, outputs); err != nil {
+			return fmt.Errorf("%w: playlist %q: %v", errPlacementRejected, name, err)
+		}
+		body = bytes.NewReader(playlist)
 	}
 	cleanDir := filepath.Clean(dir)
 	tmpPath := filepath.Join(cleanDir, name+".tmp")

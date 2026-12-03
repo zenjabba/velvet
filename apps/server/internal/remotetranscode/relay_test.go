@@ -195,6 +195,90 @@ func TestRelayAbortsDownstreamWhenResumesFail(t *testing.T) {
 	}
 }
 
+// A long stream may drop more than once. Drops further apart than the resume
+// window each get a fresh budget: only a burst of failures aborts the stream.
+func TestRelayResumeBudgetRenewsAfterWindow(t *testing.T) {
+	auth := NewAuthenticator(map[string][]byte{"gpu1": []byte(testWorkerKeyA)})
+	content := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64 KiB
+	drops := []int{10000, 30000}                              // offsets where upstream responses drop
+	var requests atomic.Int32
+	var clock atomic.Int64
+	start := time.Now()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, nonce, ok := auth.VerifyRequest(r, DirWorkerToServer, nil)
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		proof := ComputeProof([]byte(testWorkerKeyA), ProofServerResponse, nonce)
+		n := int(requests.Add(1))
+		// Each upstream response happens a minute after the previous one.
+		clock.Add(int64(time.Minute))
+		from := 0
+		if n > 1 {
+			from = drops[n-2]
+		}
+		if n <= len(drops) {
+			hijacker, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("response writer is not hijackable")
+				return
+			}
+			conn, buf, err := hijacker.Hijack()
+			if err != nil {
+				return
+			}
+			if n == 1 {
+				_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nAccept-Ranges: bytes\r\n%s: %s\r\n\r\n",
+					len(content), ProofHeader, proof)
+			} else {
+				_, _ = fmt.Fprintf(buf, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %d-%d/%d\r\nContent-Length: %d\r\n%s: %s\r\n\r\n",
+					from, len(content)-1, len(content), len(content)-from, ProofHeader, proof)
+			}
+			_, _ = buf.Write(content[from:drops[n-1]])
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set(ProofHeader, proof)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, len(content)-1, len(content)))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)-from))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(content[from:])
+	}))
+	defer upstream.Close()
+
+	relay, err := StartRelay("gpu1", []byte(testWorkerKeyA), upstream.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.Close()
+	relay.retryDelay = 5 * time.Millisecond
+	relay.maxResumes = 1
+	relay.resumeWindow = 30 * time.Second
+	relay.now = func() time.Time { return start.Add(time.Duration(clock.Load())) }
+
+	jobID := strings.Repeat("j", 32)
+	relay.Register(jobID, strings.Repeat("s", 43))
+
+	resp, err := http.Get(relay.JobURL(jobID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read resumed body failed: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("resumed bytes mismatch: got %d bytes, want %d", len(got), len(content))
+	}
+	if requests.Load() != 3 {
+		t.Fatalf("upstream requests = %d, want 3 (1 initial + 2 resumes in separate windows)", requests.Load())
+	}
+}
+
 func TestRelayRefusesRedirectsAndBadProof(t *testing.T) {
 	var redirectHits atomic.Int32
 	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

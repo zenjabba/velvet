@@ -20,6 +20,9 @@ func TestPlaceFileValidAndForbiddenNames(t *testing.T) {
 	// Allowed names succeed.
 	for _, name := range []string{"init.mp4", "segment-000000.m4s", "media.m3u8"} {
 		payload := []byte("content-" + name)
+		if strings.HasSuffix(name, ".m3u8") {
+			payload = []byte(testFFmpegPlaylist) // playlists are checked as playlists (playlist_test.go)
+		}
 		if err := placeFile(context.Background(), dir, name, allowed, int64(len(payload)), bytes.NewReader(payload), nil); err != nil {
 			t.Fatalf("placeFile(%q) failed: %v", name, err)
 		}
