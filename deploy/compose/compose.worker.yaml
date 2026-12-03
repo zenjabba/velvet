@@ -1,0 +1,66 @@
+# Standalone Compose file for a remote GPU transcode worker host
+# (apps/server/docs/remote-transcoding.md). Run this on the host with the GPU; it needs
+# no database, no Valkey, and no media mount.
+#
+# Keep VELVET_VERSION aligned with Velvet Server so both run the exact same pinned FFmpeg.
+#
+# Find the GPU render node and its owning host group (Intel/AMD VAAPI, QSV, AMF):
+#   ls -l /dev/dri/
+#   stat -c %g /dev/dri/renderD128
+# For NVIDIA GPUs, replace devices/group_add with the NVIDIA Container Toolkit runtime
+# (apps/server/deploy/compose/accelerators.md).
+#
+# Bind VELVET_TRANSCODE_WORKER_PUBLISH to the LAN address Velvet Server uses (for example
+# 192.0.2.10:8090) and restrict port 8090 at the firewall to Velvet Server only. Plain HTTP
+# is intended only on a trusted LAN or encrypted overlay/VPN; enable TLS otherwise (and
+# adjust the healthcheck URL if you enable TLS on the worker listener).
+name: velvet-transcode-worker
+
+services:
+  velvet-transcode-worker:
+    image: "${VELVET_SERVER_IMAGE:-ghcr.io/velvet-project/velvet-server:${VELVET_VERSION:-v0.1.0-beta.1}}"
+    pull_policy: missing
+    restart: unless-stopped
+    user: "${PUID:-65532}:${PGID:-65532}"
+    command: ["transcode-worker"]
+    environment:
+      VELVET_TRANSCODE_WORKER_NAME: "${VELVET_TRANSCODE_WORKER_NAME:?Set VELVET_TRANSCODE_WORKER_NAME (e.g. gpu1)}"
+      VELVET_TRANSCODE_WORKER_KEY_FILE: /run/secrets/transcode-worker-key
+      VELVET_TRANSCODE_WORKER_ADDR: "${VELVET_TRANSCODE_WORKER_ADDR:-:8090}"
+      VELVET_TRANSCODE_WORKER_SERVER_URL: "${VELVET_TRANSCODE_WORKER_SERVER_URL:?Set VELVET_TRANSCODE_WORKER_SERVER_URL to the server source URL (e.g. http://192.0.2.5:8091)}"
+      VELVET_TRANSCODE_WORKER_SCRATCH_DIR: /var/lib/velvet-worker
+      VELVET_TRANSCODE_WORKER_MAX_JOBS: "${VELVET_TRANSCODE_WORKER_MAX_JOBS:-4}"
+      VELVET_TRANSCODE_WORKER_TLS_CERT_FILE: "${VELVET_TRANSCODE_WORKER_TLS_CERT_FILE:-}"
+      VELVET_TRANSCODE_WORKER_TLS_KEY_FILE: "${VELVET_TRANSCODE_WORKER_TLS_KEY_FILE:-}"
+      VELVET_TRANSCODE_WORKER_CA_FILE: "${VELVET_TRANSCODE_WORKER_CA_FILE:-}"
+      VELVET_HARDWARE_DEVICES: "${VELVET_HARDWARE_DEVICES:-}"
+      VELVET_PLAYBACK_SOFTWARE_THREADS: "${VELVET_PLAYBACK_SOFTWARE_THREADS:-}"
+      VELVET_LOG_LEVEL: "${VELVET_LOG_LEVEL:-info}"
+      TMPDIR: /tmp
+    devices:
+      - "${VELVET_RENDER_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128:rw"
+    group_add:
+      - "${VELVET_RENDER_GID:?Set VELVET_RENDER_GID to the host group that owns the render node}"
+    ports:
+      # Bind to the LAN address Velvet Server uses, e.g. VELVET_TRANSCODE_WORKER_PUBLISH=192.0.2.10:8090.
+      - "${VELVET_TRANSCODE_WORKER_PUBLISH:-127.0.0.1:8090}:8090"
+    volumes:
+      - type: bind
+        source: "${VELVET_TRANSCODE_WORKER_SCRATCH_PATH:?Set VELVET_TRANSCODE_WORKER_SCRATCH_PATH to a dedicated scratch directory}"
+        target: /var/lib/velvet-worker
+      - type: bind
+        source: "${VELVET_TRANSCODE_WORKER_KEY_HOST_PATH:?Set VELVET_TRANSCODE_WORKER_KEY_HOST_PATH to the worker key file}"
+        target: /run/secrets/transcode-worker-key
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "/velvet-server", "healthcheck", "http://127.0.0.1:8090/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

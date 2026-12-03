@@ -157,6 +157,11 @@ hardware-lab workflow publishes the same JSON evidence for each supported backen
 4. an induced pre-publication hardware failure restarts the whole operation with software; and
 5. attributable failures degrade and quarantine only the affected capability key.
 
+Playback video transcoding can also be offloaded to stateless GPU workers on other hosts over HTTP(S)
+without mounting media on the worker or exposing the database; see
+[remote transcoding](remote-transcoding.md) for architecture, security, configuration, and
+deployment.
+
 ## Cached renditions
 
 Administrators can request a durable `transcoded_rendition` asset for a canonical rendition and capability

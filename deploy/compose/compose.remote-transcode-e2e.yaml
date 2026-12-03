@@ -1,0 +1,63 @@
+# Test overlay for deploy/compose/remote-transcode-e2e.sh.
+# Adds a software-only velvet-transcode-worker container on velvet-private, wires
+# velvet-server to offload software video transcodes to it, and mounts the E2E driver
+# script read-only into velvet-web.
+services:
+  velvet-transcode-worker:
+    image: "${VELVET_SERVER_IMAGE:?Set VELVET_SERVER_IMAGE}"
+    pull_policy: missing
+    user: "${PUID:-1000}:${PGID:-1000}"
+    command: ["transcode-worker"]
+    environment:
+      VELVET_TRANSCODE_WORKER_NAME: worker1
+      VELVET_TRANSCODE_WORKER_KEY_FILE: /run/secrets/worker1-key
+      VELVET_TRANSCODE_WORKER_ADDR: ":8090"
+      VELVET_TRANSCODE_WORKER_SERVER_URL: "http://velvet-server:8091"
+      VELVET_TRANSCODE_WORKER_SCRATCH_DIR: /var/lib/velvet-worker
+      VELVET_TRANSCODE_WORKER_MAX_JOBS: "2"
+      VELVET_LOG_LEVEL: info
+      TMPDIR: /tmp
+    volumes:
+      - type: bind
+        source: "${VELVET_E2E_WORKER_SCRATCH:?Set VELVET_E2E_WORKER_SCRATCH}"
+        target: /var/lib/velvet-worker
+      - type: bind
+        source: "${VELVET_E2E_WORKER_KEY_FILE:?Set VELVET_E2E_WORKER_KEY_FILE}"
+        target: /run/secrets/worker1-key
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs: ["/tmp:size=128m,mode=1777"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "/velvet-server", "healthcheck", "http://127.0.0.1:8090/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    networks: [velvet-private]
+
+  velvet-server:
+    environment:
+      VELVET_REMOTE_TRANSCODE_WORKERS: "worker1=http://velvet-transcode-worker:8090"
+      VELVET_REMOTE_TRANSCODE_KEYS_FILE: /run/secrets/remote-transcode-keys
+      VELVET_REMOTE_TRANSCODE_SOURCE_ADDR: ":8091"
+      VELVET_REMOTE_TRANSCODE_SOFTWARE: "true"
+    volumes:
+      - type: bind
+        source: "${VELVET_E2E_KEYS_FILE:?Set VELVET_E2E_KEYS_FILE}"
+        target: /run/secrets/remote-transcode-keys
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      velvet-transcode-worker: { condition: service_healthy }
+
+  velvet-web:
+    volumes:
+      - type: bind
+        source: ./remote-transcode-e2e.mjs
+        target: /opt/velvet-smoke/remote-transcode-e2e.mjs
+        read_only: true

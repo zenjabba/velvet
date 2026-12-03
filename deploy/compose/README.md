@@ -14,6 +14,8 @@ reference for each file and setting.
 | `compose.proxy.yaml` | Optional: attach Web to your reverse proxy's Docker network. |
 | `compose.loopback.yaml` | Optional: publish Web on the host's `127.0.0.1` (nginx on the host, or no proxy). |
 | `compose.gpu.yaml` | Optional: map one GPU render node (Intel or AMD) for hardware decoding and encoding. |
+| `compose.remote-transcode.yaml` | Optional: publish Velvet Server's source listener and mount worker keys for remote GPU playback transcoding. |
+| `compose.worker.yaml` | Standalone Compose file for a remote GPU transcode worker host (`velvet-server transcode-worker`). |
 | `.env.example` | Every setting, commented. `scripts/generate-secrets.sh` turns it into your `.env`. |
 | `preflight.sh` | Checks `.env` (secrets, paths, sign-in, the GPU overlay) before you start the stack. |
 | `build-local-images.sh` | For developers: builds both images from this checkout and pins them in `release.env`. |
