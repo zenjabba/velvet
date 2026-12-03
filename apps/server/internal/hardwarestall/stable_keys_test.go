@@ -160,3 +160,25 @@ func TestAdoptedStoreRowsUseStableKeys(t *testing.T) {
 		t.Fatal("a row the store returned under the render node does not match its GPU")
 	}
 }
+
+func TestDeviceKeyKeepsRemoteSelectorsDistinctFromLocalGPUs(t *testing.T) {
+	useFakeIntel(t, "renderD128")
+	local := DeviceKey("vaapi", "/dev/dri/renderD128")
+	remoteVAAPI := DeviceKey("vaapi", "remote:gpu1:/dev/dri/renderD128")
+	remoteQSV := DeviceKey("qsv", "remote:gpu1:/dev/dri/renderD128")
+	if remoteVAAPI != "remote:gpu1:/dev/dri/renderD128" {
+		t.Fatalf("remote VAAPI DeviceKey = %q, want unchanged remote selector", remoteVAAPI)
+	}
+	if remoteQSV != remoteVAAPI {
+		t.Fatalf("remote VAAPI %q and QSV %q on one node must share a key", remoteVAAPI, remoteQSV)
+	}
+	if remoteVAAPI == local {
+		t.Fatalf("remote DeviceKey %q collided with local GPU %q", remoteVAAPI, local)
+	}
+	if got := DeviceKey("nvidia", "remote:gpu2:0"); got != "remote:gpu2:0" {
+		t.Fatalf("remote NVIDIA DeviceKey = %q, want remote:gpu2:0", got)
+	}
+	if got := DeviceKey("videotoolbox", "remote:mac1:"); got != "remote:mac1:" {
+		t.Fatalf("remote VideoToolbox DeviceKey = %q, want remote:mac1:", got)
+	}
+}

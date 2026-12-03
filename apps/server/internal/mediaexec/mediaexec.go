@@ -1,18 +1,27 @@
 // Package mediaexec builds every ffmpeg and ffprobe command Velvet runs.
 //
-// The packaged FFmpeg has network protocols compiled in (TLS, SSH, SRT, HTTP), and Velvet never
-// needs network input: it reads local media files, the crypto protocol a local encrypted HLS
-// playlist uses, and data: URIs. So every input is opened under -protocol_whitelist
-// file,crypto,data, and a URL nested in a local HLS, DASH or concat file is held to the same list.
-// Outputs are local paths or stdout that Velvet chooses, and are not restricted.
+// The packaged FFmpeg has network protocols compiled in (TLS, SSH, SRT, HTTP), and local Velvet
+// operations never need network input: they read local media files, the crypto protocol a local
+// encrypted HLS playlist uses, and data: URIs. So every local input is opened under
+// -protocol_whitelist file,crypto,data, and a URL nested in a local HLS, DASH or concat file is
+// held to the same list. Outputs are local paths or stdout that Velvet chooses, and are not
+// restricted.
 //
-// Build every ffmpeg and ffprobe command with FFmpeg or FFprobe (or, when a wrapper such as nice
-// runs the tool, with FFmpegArgs or FFprobeArgs); a contract test fails on a command built any
-// other way.
+// Only a remote transcode worker's job widens the whitelist, through RemoteFFmpeg /
+// RemoteFFmpegArgs, and only for the one loopback HTTP URL its local source relay serves: it opens
+// that single input under -protocol_whitelist http,tcp and -format_whitelist restricted to
+// single-file media demuxers so no manifest input can make FFmpeg fetch other URLs.
+//
+// Build every ffmpeg and ffprobe command with FFmpeg, FFprobe or RemoteFFmpeg (or, when a wrapper
+// such as nice runs the tool, with FFmpegArgs, FFprobeArgs or RemoteFFmpegArgs); a contract test
+// fails on a command built any other way.
 package mediaexec
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"net/url"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -34,8 +43,21 @@ func ThreadLimit(ctx context.Context) int {
 	return threads
 }
 
-// ProtocolWhitelist is every protocol an ffmpeg or ffprobe input may open.
+// ProtocolWhitelist is every protocol a local ffmpeg or ffprobe input may open.
 const ProtocolWhitelist = "file,crypto,data"
+
+// RemoteSourceInput is the placeholder input Velvet Server sends in a remote
+// transcode job's argument list; the worker replaces it with its loopback
+// source relay URL via RemoteFFmpegArgs.
+const RemoteSourceInput = "velvet-remote-source:"
+
+// RemoteSourceProtocols is the protocol whitelist for a worker's single
+// loopback relay input.
+const RemoteSourceProtocols = "http,tcp"
+
+// RemoteSourceFormats restricts a worker's remote input to single-file media
+// demuxers so a playlist or concat manifest cannot make FFmpeg open other URLs.
+const RemoteSourceFormats = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpegts,mpeg,mpegvideo,ogg,mxf,rm,dv,h264,hevc,m4v,nut,wtv"
 
 // informational are the flags of a call that opens no input (it prints the build's version,
 // configuration or components), which take no whitelist.
@@ -140,4 +162,87 @@ func FFmpeg(ctx context.Context, path string, arguments ...string) *exec.Cmd {
 // FFprobe is exec.CommandContext for the ffprobe at path, with its input whitelisted.
 func FFprobe(ctx context.Context, path string, arguments ...string) *exec.Cmd {
 	return exec.CommandContext(ctx, path, FFprobeArgs(arguments, ThreadLimit(ctx))...)
+}
+
+var forbiddenRemoteOptions = []string{"-protocol_whitelist", "-protocol_blacklist", "-format_whitelist"}
+
+func isForbiddenRemoteOption(argument string) bool {
+	for _, option := range forbiddenRemoteOptions {
+		if argument == option || strings.HasPrefix(argument, option+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateLoopbackSourceURL(sourceURL string) error {
+	if sourceURL == "" || strings.TrimSpace(sourceURL) != sourceURL || strings.ContainsAny(sourceURL, "\x00\r\n") {
+		return errors.New("remote source URL is invalid")
+	}
+	parsed, err := url.Parse(sourceURL)
+	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Host == "" || parsed.Opaque != "" {
+		return errors.New("remote source URL must be a plain loopback http URL")
+	}
+	host := parsed.Hostname()
+	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
+		return errors.New("remote source URL must target a loopback host")
+	}
+	return nil
+}
+
+// RemoteFFmpegArgs validates a remote job's arguments, widens the whitelist for
+// its single loopback sourceURL input, and replaces RemoteSourceInput with
+// sourceURL. Thread limits behave as in FFmpegArgs.
+func RemoteFFmpegArgs(arguments []string, sourceURL string, limits ...int) ([]string, error) {
+	if err := validateLoopbackSourceURL(sourceURL); err != nil {
+		return nil, err
+	}
+	inputs := 0
+	for index := 0; index < len(arguments); index++ {
+		argument := arguments[index]
+		if isForbiddenRemoteOption(argument) {
+			return nil, fmt.Errorf("remote FFmpeg arguments must not include %s", argument)
+		}
+		if argument == "-i" {
+			if index+1 >= len(arguments) {
+				return nil, errors.New("remote FFmpeg -i flag is missing its input value")
+			}
+			inputs++
+			if arguments[index+1] != RemoteSourceInput {
+				return nil, errors.New("remote FFmpeg input must be the remote source placeholder")
+			}
+			index++
+		}
+	}
+	if inputs != 1 {
+		return nil, fmt.Errorf("remote FFmpeg arguments must contain exactly one -i input (got %d)", inputs)
+	}
+	if len(limits) != 0 && limits[0] > 0 {
+		arguments = cappedFFmpegArgs(arguments, limits[0])
+	}
+	result := make([]string, 0, len(arguments)+4)
+	for index := 0; index < len(arguments); index++ {
+		if arguments[index] == "-i" && index+1 < len(arguments) {
+			result = append(result,
+				"-protocol_whitelist", RemoteSourceProtocols,
+				"-format_whitelist", RemoteSourceFormats,
+				"-i", sourceURL,
+			)
+			index++
+			continue
+		}
+		result = append(result, arguments[index])
+	}
+	return result, nil
+}
+
+// RemoteFFmpeg is exec.CommandContext for a transcode worker's ffmpeg, opening
+// only its loopback source relay URL under RemoteSourceProtocols and
+// RemoteSourceFormats.
+func RemoteFFmpeg(ctx context.Context, path, sourceURL string, arguments ...string) (*exec.Cmd, error) {
+	resolved, err := RemoteFFmpegArgs(arguments, sourceURL, ThreadLimit(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return exec.CommandContext(ctx, path, resolved...), nil
 }

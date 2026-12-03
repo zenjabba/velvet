@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/Velvet-Project/velvet-server/internal/gpuid"
+	"github.com/Velvet-Project/velvet-server/internal/remotedevice"
 )
 
 // DefaultCooldown is how long a device stays paused after a stall. A GPU
@@ -69,13 +70,18 @@ const (
 )
 
 // DeviceKey names the device a backend runs on, whichever vendor it is. A
-// GPU with a stable identity (gpuid) is keyed by it, so VAAPI and QSV on
-// one GPU share a key and a renumbered node keeps its history. Otherwise:
-// the render node path, a family and index ("cuda:0", "d3d11va:1"), or the
-// family alone for one implicit device (VideoToolbox, v4l2m2m).
+// remote device keeps its remote selector unchanged so VAAPI and QSV on one
+// remote node share a key and never collide with a local GPU. A local GPU with
+// a stable identity (gpuid) is keyed by it, so VAAPI and QSV on one GPU share
+// a key and a renumbered node keeps its history. Otherwise: the render node
+// path, a family and index ("cuda:0", "d3d11va:1"), or the family alone for
+// one implicit device (VideoToolbox, v4l2m2m).
 func DeviceKey(backend, selector string) string {
-	family := deviceFamily(backend)
 	selector = strings.TrimSpace(selector)
+	if _, _, ok := remotedevice.Split(selector); ok {
+		return selector
+	}
+	family := deviceFamily(backend)
 	if key, ok := gpuid.Default().Key(backend, selector); ok {
 		return key
 	}
