@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -225,7 +226,14 @@ func (relay *Relay) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 	usage := relay.usageOf(jobID)
 	if request.Method == http.MethodGet {
 		usage.requests.Add(1)
-		if usage.streams != nil && relay.serveWindowed(writer, request, sourceID, usage) {
+		if usage.streams != nil {
+			// A generation job reads one bounded range at a time, never a
+			// whole file or an open-ended range.
+			if !relay.serveWindowed(writer, request, sourceID, usage) {
+				slog.Warn("refused a generation job's source request that is not one bounded range",
+					"job_id", jobID, "range", origRange, "if_range", origIfRange != "")
+				writer.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			}
 			return
 		}
 	}

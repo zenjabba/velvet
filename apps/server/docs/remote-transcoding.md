@@ -73,22 +73,31 @@ source, and returns exactly one file.
   Backlog work the preview policy keeps off GPUs, and stills that are PNG, cropped or square, run
   only on this host.
 - **Slots:** a worker accepts a generation job only while it keeps one job slot free for playback
-  (`activeJobs + 1 < maxJobs`), and the server runs at most one generation job at a time on each
-  remote device (`remote:<worker>:<selector>`, the key playback and the stall breaker use, so
-  VA-API and QSV on one render node share it). A job that waits more than 30 seconds for the device
-  runs on the next executor instead. Background jobs wait for the processing controls before they
+  (`activeJobs + 1 < maxJobs`), checked by the server when it plans and again when the job starts,
+  and by the worker. The server runs at most one generation job at a time on each remote device
+  (`remote:<worker>:<selector>`, the key playback and the stall breaker use, so VA-API and QSV on
+  one render node share it), and the worker holds each device to one generation job until its
+  generator has returned, so a job the server gave up on cannot overlap the next. A job that waits
+  more than 30 seconds for the device runs on the next executor instead. Background jobs wait for the processing controls before they
   start, as local ones do, so none starts while background processing is paused (one already
   running finishes), and each also takes that remote device's background slot. On-demand work
   waits for neither.
 - **What comes back:** one file, `generated.jpg` for a still or sprite sheet (at most 64 MiB) or
   `generated.mp4` for a preview (at most 512 MiB). The server refuses any other name, a second
-  file, or a larger one, writes it as `<name>.tmp` beside the job's output and renames it into
-  place, then validates it as it validates local output (image size, sheet geometry, preview
+  file, or a larger one. It writes the file into a private folder beside the job's output and
+  moves it into place only once the worker's exit frame reports success and nothing but a heartbeat
+  follows it, then validates it as it validates local output (image size, sheet geometry, preview
   duration and streams) before the asset is stored.
+- **Scratch:** a generation job's folder on the worker (sprite tiles, preview parts and the output)
+  is measured every second; a job whose folder holds more than 2 GiB is stopped.
 - **Failures:** an exit frame carries a failure class. `media_damaged` and `media_undecodable` fail
-  the job as a local run would, without reading the source again on this host. A stall, an
-  unsupported stream, an unavailable device, output that fails validation, a refusal (the worker or
-  device busy) or a lost connection lets the next executor run, ending with this host's own.
+  the job as a local run would, without reading the source again on this host, provided the worker
+  read the source: a worker that reports damage without having asked for any of it is not
+  believed. A refusal before the worker read anything (the worker or device busy, the last slot
+  kept) lets the next device run, a worker's or this host's. Any other failure after the worker
+  read the source (a stall, an unsupported stream, output that fails validation, a lost
+  connection) skips the remaining worker devices: this host makes the asset, so a job's source is
+  read by one worker at most.
 - **Logs:** the server logs `generating asset on a remote worker` and `generated asset on a remote
   worker` (or `remote asset generation failed`) with the asset ID, type, worker and executor, and
   `remote generation source reads` with the bytes the source listener served for the job. The
@@ -98,7 +107,10 @@ source, and returns exactly one file.
 ### Source reads
 
 A remote generation job reads about what the same job reads locally, never the whole file unless
-the job needs all of it. The worker's FFmpeg asks its relay for bounded 32 KiB ranges on demand
+the job needs all of it. Its source grant serves only GETs of one bounded range of at most 4 MiB,
+without `If-Range`, and answers anything else, a request without a range or an open-ended one
+included, with `416`; the relay refuses the same requests from FFmpeg before they reach the server.
+The worker's FFmpeg asks its relay for bounded 32 KiB ranges on demand
 (`-multiple_requests 1 -initial_request_size 32768 -request_size 32768`), each only once it has read
 the last: the blocks a local FFmpeg reads a file in. The relay passes a range that does not continue
 an earlier one through exactly. For ranges that follow one another it reads ahead in proportion to
@@ -120,11 +132,17 @@ keyframe before each one. Measured on a 7.1 MB, 30-second 640x360 H.264 file wit
 | Still at 12 s | 688,128 bytes | 694,400 bytes in 21 requests |
 | Scene cover, 5 candidates | 9,830,400 bytes | 10,045,530 bytes in 219 requests |
 | Sprite sheet, 3 tiles on keyframes (one pass) | 7,131,488 bytes (the whole file) | 7,131,488 bytes in 60 requests |
-| Sprite sheet, 15 tiles (the pass ends short; each tile grabbed) | 35,280,648 bytes | 33,442,424 bytes in 485 requests |
+| Sprite sheet, 15 tiles (the pass ends short; each tile grabbed) | 35,215,112 bytes | 33,588,574 bytes in 485 requests |
 | Preview, three 1 s cuts | 1,536,155 bytes | 1,212,416 bytes in 37 requests |
+
+The 15-tile sprite's figures vary by a few hundred kilobytes from run to run, on both sides.
 
 A job that falls back to this host after a remote failure reads the source again here, except
 where the worker refused it before reading (busy, no free slot) or reported the source damaged.
+A failure FFmpeg reports without a class (an error that is neither damage nor a stall) is read
+again here, as a local failure of the same kind is retried. A remote attempt that runs until the
+job's deadline leaves this host no time to make the asset in that attempt; the job fails with a
+timeout and is retried later, as a local one is.
 
 ## Security model
 
@@ -301,7 +319,10 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
   seek videos, PNG stills and cached renditions still run on the server host.
 - A remote generation job can read a little more of the source than the same job locally (up to a
   sixteenth more per sequential stream, see [Source reads](#source-reads)), and a job that falls back
-  after a remote failure reads it again on the server host.
+  after a remote failure reads it again on the server host (one worker read at most, then this
+  host's).
+- A worker's `media_damaged` or `media_undecodable` class ends the job on the worker's word, once
+  it has read the source: the server does not decode the source again to confirm it.
 - The server cannot tell a worker to stop offering generation; remove the worker, or leave
   `VELVET_REMOTE_TRANSCODE_SOFTWARE` unset to keep worker CPUs out of it.
 - Server and worker must run an FFmpeg with matching version and build configuration (keep both

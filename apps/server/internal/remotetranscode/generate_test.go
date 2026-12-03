@@ -246,7 +246,7 @@ func TestRemoteGenerationEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("a source the decoder rejects fails the job, with its class", func(t *testing.T) {
+	t.Run("a source the decoder rejects fails the job once read", func(t *testing.T) {
 		broken := filepath.Join(t.TempDir(), "broken.mp4")
 		if err := os.WriteFile(broken, bytes.Repeat([]byte("not media "), 4096), 0o600); err != nil {
 			t.Fatal(err)
@@ -258,7 +258,62 @@ func TestRemoteGenerationEndToEnd(t *testing.T) {
 			t.Fatal("a broken source made a thumbnail")
 		}
 		t.Logf("broken source: %v", err)
+		// FFmpeg's own failure carries no class (this host's generator
+		// reports it the same way), but the worker read the source, so Run
+		// does not hand the job to another worker.
+		if errors.Is(err, generatedassets.ErrRemoteUnread) {
+			t.Fatalf("broken source: %v is marked unread", err)
+		}
 	})
+
+	t.Run("the worker runs one generation job per device", func(t *testing.T) {
+		worker.mu.Lock()
+		worker.generating = map[string]bool{"software": true}
+		worker.mu.Unlock()
+		defer func() {
+			worker.mu.Lock()
+			worker.generating = nil
+			worker.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		err := pool.Generate(ctx, software, clip, filepath.Join(t.TempDir(), "thumbnail.jpg"), jobs[0].job)
+		if !errors.Is(err, errRemoteGenerationBusy) || !errors.Is(err, generatedassets.ErrRemoteUnread) {
+			t.Fatalf("Generate on a busy device = %v, want busy and unread", err)
+		}
+	})
+}
+
+// TestGenerationScratchBudgetStopsTheJob checks a job whose folder outgrows
+// its budget is stopped with errGenerationScratchBudget.
+func TestGenerationScratchBudgetStopsTheJob(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "parts"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"generated.mp4", "parts/part-0.mp4"} {
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, 600), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if used := directoryBytes(dir); used != 1200 {
+		t.Fatalf("directoryBytes = %d, want 1200", used)
+	}
+	ctx, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	done := make(chan struct{})
+	go func() {
+		watchGenerationScratch(ctx, dir, 1000, stop)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watcher did not stop a job over its budget")
+	}
+	if cause := context.Cause(ctx); !errors.Is(cause, errGenerationScratchBudget) {
+		t.Fatalf("cause = %v, want the scratch budget", cause)
+	}
 }
 
 func checkJPEG(width, height int) func(t *testing.T, path string) {
@@ -356,6 +411,16 @@ func TestRemoteGenerationPlacesOnlyTheJobsOutput(t *testing.T) {
 	job := generatedassets.RemoteJob{AssetType: "thumbnail", Params: generatedassets.RemoteParams{Width: 320, Height: 180}}
 	device := generatedassets.RemoteDevice{Worker: "gpu1", Backend: "software"}
 	jpegBytes := []byte("\xff\xd8\xff\xe0 not really a jpeg")
+	// pool is the case's pool; markRead counts a source request on its
+	// grant, as a worker's first read does.
+	var pool *Pool
+	markRead := func() {
+		pool.sources.mu.Lock()
+		defer pool.sources.mu.Unlock()
+		for _, entry := range pool.sources.entries {
+			entry.usage.requests.Add(1)
+		}
+	}
 	cases := []struct {
 		name   string
 		frames func(writer http.ResponseWriter)
@@ -371,6 +436,49 @@ func TestRemoteGenerationPlacesOnlyTheJobsOutput(t *testing.T) {
 			if content, _ := os.ReadFile(output); !bytes.Equal(content, jpegBytes) {
 				t.Fatalf("output = %q", content)
 			}
+			if entries, _ := os.ReadDir(filepath.Dir(output)); len(entries) != 1 {
+				t.Fatalf("%d entries beside the output, want the output alone", len(entries))
+			}
+		}},
+		{"a heartbeat after the exit is the stream closing", func(writer http.ResponseWriter) {
+			_ = WriteFileFrame(writer, "generated.jpg", int64(len(jpegBytes)), bytes.NewReader(jpegBytes))
+			_ = WriteExitFrame(writer, ExitPayload{})
+			_ = WriteFrame(writer, FrameHeartbeat, nil)
+		}, func(t *testing.T, err error, output string) {
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+		}},
+		{"a failed exit places nothing", func(writer http.ResponseWriter) {
+			markRead()
+			_ = WriteFileFrame(writer, "generated.jpg", int64(len(jpegBytes)), bytes.NewReader(jpegBytes))
+			_ = WriteExitFrame(writer, ExitPayload{ExitCode: 1, Error: "validation failed",
+				Class: generatedassets.RemoteFailureInvalid})
+		}, func(t *testing.T, err error, output string) {
+			if err == nil || errors.Is(err, generatedassets.ErrRemoteUnread) {
+				t.Fatalf("Generate = %v, want a failure after reading", err)
+			}
+			assertNoFiles(t, filepath.Dir(output))
+		}},
+		{"frames after the exit are refused", func(writer http.ResponseWriter) {
+			_ = WriteFileFrame(writer, "generated.jpg", int64(len(jpegBytes)), bytes.NewReader(jpegBytes))
+			_ = WriteExitFrame(writer, ExitPayload{})
+			_ = WriteFrame(writer, FrameStdout, []byte("more"))
+		}, func(t *testing.T, err error, output string) {
+			if !errors.Is(err, errPlacementRejected) {
+				t.Fatalf("Generate = %v, want a rejected stream", err)
+			}
+			assertNoFiles(t, filepath.Dir(output))
+		}},
+		{"a stream cut inside a frame after the exit is refused", func(writer http.ResponseWriter) {
+			_ = WriteFileFrame(writer, "generated.jpg", int64(len(jpegBytes)), bytes.NewReader(jpegBytes))
+			_ = WriteExitFrame(writer, ExitPayload{})
+			_, _ = writer.Write([]byte{FrameHeartbeat, 0})
+		}, func(t *testing.T, err error, output string) {
+			if !errors.Is(err, errPlacementRejected) {
+				t.Fatalf("Generate = %v, want a rejected stream", err)
+			}
+			assertNoFiles(t, filepath.Dir(output))
 		}},
 		{"another name is refused", func(writer http.ResponseWriter) {
 			_ = WriteFileFrame(writer, "other.jpg", int64(len(jpegBytes)), bytes.NewReader(jpegBytes))
@@ -406,17 +514,28 @@ func TestRemoteGenerationPlacesOnlyTheJobsOutput(t *testing.T) {
 			}
 		}},
 		{"a damaged source keeps its class", func(writer http.ResponseWriter) {
+			markRead()
 			_ = WriteExitFrame(writer, ExitPayload{ExitCode: 1, Error: "decode failed",
 				Class: generatedassets.RemoteFailureDamaged})
 		}, func(t *testing.T, err error, output string) {
-			if generatedassets.RemoteFailureClass(err) != generatedassets.RemoteFailureDamaged {
+			if generatedassets.RemoteFailureClass(err) != generatedassets.RemoteFailureDamaged ||
+				errors.Is(err, generatedassets.ErrRemoteUnread) {
 				t.Fatalf("Generate = %v, want a damaged source", err)
+			}
+		}},
+		{"a damaged source the worker never read is not believed", func(writer http.ResponseWriter) {
+			_ = WriteExitFrame(writer, ExitPayload{ExitCode: 1, Error: "decode failed",
+				Class: generatedassets.RemoteFailureDamaged})
+		}, func(t *testing.T, err error, output string) {
+			if !errors.Is(err, generatedassets.ErrRemoteUnread) ||
+				generatedassets.RemoteFailureClass(err) == generatedassets.RemoteFailureDamaged {
+				t.Fatalf("Generate = %v, want an unread failure without the damaged class", err)
 			}
 		}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			pool := fakeGenerationPool(t, key, testCase.frames)
+			pool = fakeGenerationPool(t, key, testCase.frames)
 			output := filepath.Join(t.TempDir(), "thumbnail-1.jpg")
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -429,6 +548,27 @@ func TestRemoteGenerationPlacesOnlyTheJobsOutput(t *testing.T) {
 				t.Fatalf("%d grants outlived their job", grants)
 			}
 		})
+	}
+}
+
+// TestRemoteGenerationRechecksTheWorkersSlots checks a job that finds the
+// worker down to its last slot when it starts is refused before any read,
+// so Run may try another device.
+func TestRemoteGenerationRechecksTheWorkersSlots(t *testing.T) {
+	sent := false
+	pool := fakeGenerationPool(t, []byte(testWorkerKeyA), func(http.ResponseWriter) { sent = true })
+	pool.mu.Lock()
+	pool.byName["gpu1"].activeJobs = 3
+	pool.mu.Unlock()
+	source := filepath.Join(t.TempDir(), "source.mp4")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := pool.Generate(context.Background(), generatedassets.RemoteDevice{Worker: "gpu1", Backend: "software"},
+		source, filepath.Join(t.TempDir(), "thumbnail-1.jpg"),
+		generatedassets.RemoteJob{AssetType: "thumbnail", Params: generatedassets.RemoteParams{Width: 320, Height: 180}})
+	if !errors.Is(err, errRemoteGenerationBusy) || !errors.Is(err, generatedassets.ErrRemoteUnread) || sent {
+		t.Fatalf("Generate = %v (sent %v), want a busy worker, unread and unsent", err, sent)
 	}
 }
 

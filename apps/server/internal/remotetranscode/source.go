@@ -28,6 +28,10 @@ type sourceRegistration struct {
 	// reads already in flight as well as refusing new ones.
 	ended chan struct{}
 	usage *sourceUsage
+	// maxRange, when set, makes every GET name one bounded range of at most
+	// maxRange bytes, with no If-Range: a generation job's grant, which
+	// never reads more than its worker's relay asks for.
+	maxRange int64
 }
 
 // SourceUsage is what a grant served: the worker's requests and the bytes
@@ -109,6 +113,21 @@ func (registry *SourceRegistry) clock() time.Time {
 // Register grants worker access to path under sourceID until expires, pinning
 // the file's size and modification time at registration.
 func (registry *SourceRegistry) Register(sourceID, worker, jobID, path string, expires time.Time) error {
+	return registry.register(sourceID, worker, jobID, path, expires, 0)
+}
+
+// RegisterBounded is Register for a grant whose every GET must name one
+// bounded range of at most maxRange bytes; any other GET is refused with 416.
+func (registry *SourceRegistry) RegisterBounded(sourceID, worker, jobID, path string, expires time.Time,
+	maxRange int64) error {
+	if maxRange <= 0 {
+		return errors.New("a bounded source grant needs a positive range bound")
+	}
+	return registry.register(sourceID, worker, jobID, path, expires, maxRange)
+}
+
+func (registry *SourceRegistry) register(sourceID, worker, jobID, path string, expires time.Time,
+	maxRange int64) error {
 	if !ValidOpaqueID(sourceID) {
 		return errors.New("invalid source registration ID")
 	}
@@ -131,13 +150,14 @@ func (registry *SourceRegistry) Register(sourceID, worker, jobID, path string, e
 		registry.endLocked(sourceID, prior)
 	}
 	registry.entries[sourceID] = sourceRegistration{
-		worker:  worker,
-		jobID:   jobID,
-		path:    path,
-		info:    info,
-		expires: expires,
-		ended:   make(chan struct{}),
-		usage:   &sourceUsage{},
+		worker:   worker,
+		jobID:    jobID,
+		path:     path,
+		info:     info,
+		expires:  expires,
+		ended:    make(chan struct{}),
+		usage:    &sourceUsage{},
+		maxRange: maxRange,
 	}
 	return nil
 }
@@ -233,6 +253,14 @@ func SourceHandler(registry *SourceRegistry, auth *Authenticator) http.Handler {
 			slog.Warn("remote transcode source changed after registration", "worker", worker)
 			writer.WriteHeader(http.StatusNotFound)
 			return
+		}
+		if request.Method == http.MethodGet && entry.maxRange > 0 {
+			start, end, bounded := parseBoundedRange(request.Header.Get("Range"))
+			if !bounded || end-start+1 > entry.maxRange || request.Header.Get("If-Range") != "" {
+				writer.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", entry.info.Size()))
+				writer.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
 		}
 		if request.Method == http.MethodGet && entry.usage != nil {
 			entry.usage.requests.Add(1)

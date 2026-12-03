@@ -272,15 +272,31 @@ if [ "$GENERATION_JOBS" -ge 3 ]; then
 else
   fail "worker log recorded $GENERATION_JOBS finished generation jobs, want >= 3"
 fi
+# The worker logs a job's end before it removes the job's folder, so the
+# check waits up to 10 s. It proves something only if the scratch is where
+# it looks and every finished job's ID was read from the log.
+GENERATION_JOB_IDS=$(printf '%s\n' "$WORKER_LOGS" | grep 'remote generation job finished' |
+  sed -n 's/.*job_id[=":]*\([A-Za-z0-9_-]\{22,64\}\).*/\1/p')
+PARSED_JOB_IDS=$(printf '%s\n' "$GENERATION_JOB_IDS" | grep -c . || true)
+if [ ! -d "$E2E_ROOT/worker-scratch/jobs" ]; then
+  fail "worker scratch $E2E_ROOT/worker-scratch/jobs is missing, so its job folders cannot be checked"
+fi
+if [ "$PARSED_JOB_IDS" -lt "$GENERATION_JOBS" ]; then
+  fail "read $PARSED_JOB_IDS job IDs from $GENERATION_JOBS finished generation jobs"
+fi
 LEFT_FOLDERS=0
-for job_id in $(printf '%s\n' "$WORKER_LOGS" | grep 'remote generation job finished' |
-  sed -n 's/.*job_id[=":]*\([A-Za-z0-9_-]\{22,64\}\).*/\1/p'); do
-  if [ -e "$E2E_ROOT/worker-scratch/jobs/$job_id" ]; then
-    LEFT_FOLDERS=$((LEFT_FOLDERS + 1))
-  fi
+for _ in $(seq 1 20); do
+  LEFT_FOLDERS=0
+  for job_id in $GENERATION_JOB_IDS; do
+    if [ -e "$E2E_ROOT/worker-scratch/jobs/$job_id" ]; then
+      LEFT_FOLDERS=$((LEFT_FOLDERS + 1))
+    fi
+  done
+  [ "$LEFT_FOLDERS" -eq 0 ] && break
+  sleep 0.5
 done
 if [ "$LEFT_FOLDERS" -eq 0 ]; then
-  pass "worker removed its generation job folders"
+  pass "worker removed the folders of its $PARSED_JOB_IDS generation jobs"
 else
   fail "worker left $LEFT_FOLDERS generation job folders in its scratch"
 fi

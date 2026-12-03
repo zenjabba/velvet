@@ -573,6 +573,9 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 	}
 	var lastErr error
 	lastFailureCode, lastRetryable := "software_generation_failed", true
+	// remoteRead is set once a worker failed this job after reading its
+	// source: no other worker reads it again (ErrRemoteUnread).
+	remoteRead := false
 	// hardwareErr and hardwareCode are the last failed GPU attempt's, for the
 	// software retry of a fingerprint (see the boundary below).
 	var hardwareErr error
@@ -746,6 +749,11 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 				cleanupInput()
 				return service.fail(ctx, work, jobID, "generation_timeout", ctx.Err(), true)
 			}
+			if _, fromWorker := remoteExecutor(executor); fromWorker && remoteRead {
+				// A worker already read this source and failed: this host
+				// makes the asset, so the source is read once more at most.
+				continue
+			}
 			capabilityKey := executor.CapabilityKey
 			if capabilityKey == "" {
 				capabilityKey = capabilityKeyForExecutor(executor.Name)
@@ -782,6 +790,10 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 				cleanupInput()
 				return asset, nil
 			}
+			unread := errors.Is(runErr, ErrRemoteUnread)
+			if _, fromWorker := remoteExecutor(executor); fromWorker && !unread {
+				remoteRead = true
+			}
 			damaged := errors.Is(runErr, errMediaDamaged)
 			// A damaged or unsupported source says nothing about the
 			// executor's health, and a stall is the breaker's to judge. A
@@ -792,7 +804,8 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 			watchedTimeout := work.Asset.Type != "transcoded_rendition" &&
 				(errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled))
 			if !damaged && !errors.Is(runErr, errHardwareUnsupported) && !errors.Is(runErr, errHardwareDecodeStalled) &&
-				!watchedTimeout && !errors.Is(runErr, errFingerprintDeferred) && !errors.Is(runErr, errFallbackStarved) {
+				!watchedTimeout && !errors.Is(runErr, errFingerprintDeferred) && !errors.Is(runErr, errFallbackStarved) &&
+				!unread {
 				service.planner.RecordResult(executor.CapabilityKey, false)
 			}
 			lastErr = runErr

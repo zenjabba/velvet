@@ -112,6 +112,13 @@ var errRemoteUnsupported = errors.New("this job cannot run on a remote worker")
 // no longer offers (paused after a stall, or failing its graph probe).
 var errRemoteDeviceUnavailable = errors.New("the device is not available for this job")
 
+// ErrRemoteUnread marks a remote failure before the worker read any of the
+// source: a busy or refusing worker, or one that failed before it began. Run
+// tries the job's next worker device after it; after any other remote
+// failure, the worker read the source, and Run makes the asset on this host
+// rather than have another worker read it again.
+var ErrRemoteUnread = errors.New("the worker read none of the source")
+
 // remoteJobFor is params' job for a worker, or errRemoteUnsupported.
 func remoteJobFor(params GenerateThumbnailParams) (RemoteJob, error) {
 	if !slices.Contains(RemoteAssetTypes, params.AssetType) || params.Format != "" || params.Crop != nil ||

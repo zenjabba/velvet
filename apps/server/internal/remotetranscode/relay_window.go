@@ -93,6 +93,13 @@ func (streams *readStreams) add(stream *readStream) bool {
 	}
 	stream.busy = true
 	streams.streams = append(streams.streams, stream)
+	streams.trimLocked()
+	return true
+}
+
+// trimLocked closes the least recently used idle streams beyond
+// relayMaxStreams. Busy ones are left to the release that frees them.
+func (streams *readStreams) trimLocked() {
 	for len(streams.streams) > relayMaxStreams {
 		oldest := -1
 		for index, candidate := range streams.streams {
@@ -101,15 +108,15 @@ func (streams *readStreams) add(stream *readStream) bool {
 			}
 		}
 		if oldest < 0 {
-			break
+			return
 		}
 		streams.streams[oldest].close()
 		streams.streams = append(streams.streams[:oldest], streams.streams[oldest+1:]...)
 	}
-	return true
 }
 
-// release returns a stream; one that broke off (body nil) is dropped.
+// release returns a stream; one that broke off (body nil) is dropped, and
+// the job is trimmed back to relayMaxStreams.
 func (streams *readStreams) release(stream *readStream, now time.Time) {
 	streams.mu.Lock()
 	defer streams.mu.Unlock()
@@ -123,6 +130,14 @@ func (streams *readStreams) release(stream *readStream, now time.Time) {
 			}
 		}
 	}
+	streams.trimLocked()
+}
+
+// count is the job's open streams.
+func (streams *readStreams) count() int {
+	streams.mu.Lock()
+	defer streams.mu.Unlock()
+	return len(streams.streams)
 }
 
 // closeAll ends the job's streams, a read in flight included.
@@ -163,16 +178,21 @@ func parseBoundedRange(header string) (start, end int64, ok bool) {
 	return start, end, true
 }
 
-// serveWindowed answers a windowed job's GET of a bounded range; false
-// leaves any other request to the pass-through.
+// serveWindowed answers a windowed job's GET of one bounded range. It
+// returns false, answering nothing, for any other GET: an open-ended or
+// multiple range, or one with If-Range, which a window shared between
+// requests could not honour. The caller refuses those.
 func (relay *Relay) serveWindowed(writer http.ResponseWriter, request *http.Request, sourceID string,
 	usage *relayUsage) bool {
 	start, end, ok := parseBoundedRange(request.Header.Get("Range"))
-	if !ok || usage.streams == nil {
+	if !ok || usage.streams == nil || request.Header.Get("If-Range") != "" {
 		return false
 	}
+	// No range reads more than a window: a longer one is answered in part,
+	// and FFmpeg asks for the rest. The source server refuses a larger one.
+	end = min(end, start+relayMaxWindow-1)
 	ctx, jobCtx := request.Context(), usage.streams.ctx
-	ifRange := request.Header.Get("If-Range")
+	const ifRange = ""
 	stream := usage.streams.take(start)
 	if stream == nil {
 		// Not a continuation: fetch exactly what FFmpeg asked for.
@@ -182,15 +202,14 @@ func (relay *Relay) serveWindowed(writer http.ResponseWriter, request *http.Requ
 			return true
 		}
 		if response.StatusCode != http.StatusPartialContent {
-			// Past the end (416), a grant that ended (404), and the like.
-			defer response.Body.Close()
-			for _, header := range []string{"Content-Length", "Content-Range", "Content-Type"} {
-				if value := response.Header.Get(header); value != "" {
-					writer.Header().Set(header, value)
-				}
+			// Past the end (416), a grant that ended (404), and the like:
+			// the status and the source's size go back, without a body.
+			_ = response.Body.Close()
+			if value := response.Header.Get("Content-Range"); value != "" {
+				writer.Header().Set("Content-Range", value)
 			}
+			writer.Header().Set("Content-Length", "0")
 			writer.WriteHeader(response.StatusCode)
-			_, _ = io.Copy(writer, io.LimitReader(response.Body, 64<<10))
 			return true
 		}
 		gotStart, gotEnd, total, parsed := parseContentRange(response.Header.Get("Content-Range"))

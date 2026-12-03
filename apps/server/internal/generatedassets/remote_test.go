@@ -271,6 +271,32 @@ func TestRunFallsBackToThisHostAfterARemoteFailure(t *testing.T) {
 	}
 }
 
+// TestRunLetsOneWorkerReadTheSource checks a job's source is read by one
+// worker at most: after a worker failed having read it, this host makes the
+// asset; only a worker that read none of it hands the job to the next.
+func TestRunLetsOneWorkerReadTheSource(t *testing.T) {
+	for name, testCase := range map[string]struct {
+		remote      *fakeRemote
+		remoteCalls int
+	}{
+		"a worker that read the source":   {&fakeRemote{err: errors.New("connection to the worker gpu1 lost")}, 1},
+		"output this host refuses":        {&fakeRemote{invalid: true}, 1},
+		"a busy worker that read nothing": {&fakeRemote{err: fmt.Errorf("%w: device busy", ErrRemoteUnread)}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			testCase.remote.devices = []RemoteDevice{remoteGPU, remoteSoftware}
+			asset, _, localRuns, err := remoteRun(t, testCase.remote)
+			if err != nil || asset.Status != string(storage.GeneratedAssetReady) {
+				t.Fatalf("Run = %#v, %v", asset, err)
+			}
+			if testCase.remote.calls() != testCase.remoteCalls || localRuns != 1 {
+				t.Fatalf("remote calls %d, local runs %d; want %d and 1", testCase.remote.calls(), localRuns,
+					testCase.remoteCalls)
+			}
+		})
+	}
+}
+
 func TestRunFailsADamagedSourceWithoutReadingItAgain(t *testing.T) {
 	remote := &fakeRemote{devices: []RemoteDevice{remoteGPU, remoteSoftware},
 		err: RemoteFailure(RemoteFailureDamaged, "invalid NAL unit")}

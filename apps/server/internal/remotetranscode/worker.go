@@ -63,7 +63,10 @@ type Worker struct {
 	mu           sync.Mutex
 	shuttingDown bool
 	active       map[string]context.CancelFunc
-	jobsWG       sync.WaitGroup
+	// generating holds the device each running generation job decodes on
+	// (its selector, or "software"), one job per device.
+	generating map[string]bool
+	jobsWG     sync.WaitGroup
 }
 
 // NewWorker initializes a transcode worker: sweeps stale scratch directories,

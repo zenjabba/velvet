@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -92,14 +93,31 @@ func (pool *Pool) takeGenerationSlot(ctx context.Context, device string) (func()
 // input for this job only, sends the job, and places the one file it returns
 // at output.
 func (pool *Pool) Generate(ctx context.Context, device generatedassets.RemoteDevice, input, output string,
-	job generatedassets.RemoteJob) error {
+	job generatedassets.RemoteJob) (err error) {
+	// sourceRead is whether the worker asked the grant for any of the
+	// source. A failure before it did is ErrRemoteUnread, so Run may try
+	// another worker; a worker that reports the source damaged without
+	// having read it is not believed.
+	sourceRead := false
+	defer func() {
+		if err == nil || sourceRead || errors.Is(err, generatedassets.ErrRemoteUnread) {
+			return
+		}
+		switch generatedassets.RemoteFailureClass(err) {
+		case generatedassets.RemoteFailureDamaged, generatedassets.RemoteFailureUndecodable:
+			err = fmt.Errorf("%w: worker %s reported the source damaged without reading it: %s",
+				generatedassets.ErrRemoteUnread, device.Worker, err.Error())
+		default:
+			err = fmt.Errorf("%w: %w", generatedassets.ErrRemoteUnread, err)
+		}
+	}()
 	outputName, maxBytes := GeneratedOutput(job.AssetType)
 	if outputName == "" {
 		return fmt.Errorf("asset type %q is not made remotely", job.AssetType)
 	}
-	releaseSlot, err := pool.takeGenerationSlot(ctx, device.Key())
-	if err != nil {
-		return err
+	releaseSlot, slotErr := pool.takeGenerationSlot(ctx, device.Key())
+	if slotErr != nil {
+		return slotErr
 	}
 	defer releaseSlot()
 
@@ -108,6 +126,12 @@ func (pool *Pool) Generate(ctx context.Context, device generatedassets.RemoteDev
 	if !exists || worker.state != workerAccepted {
 		pool.mu.Unlock()
 		return fmt.Errorf("remote transcode worker %s is not available", device.Worker)
+	}
+	if worker.activeJobs+1 >= worker.caps.MaxJobs {
+		// Checked again now the job starts: the plan may be older than the
+		// jobs the worker took since.
+		pool.mu.Unlock()
+		return fmt.Errorf("%w: worker %s keeps its last job slot for playback", errRemoteGenerationBusy, device.Worker)
 	}
 	workerURL := worker.url
 	workerKey := append([]byte(nil), worker.key...)
@@ -131,11 +155,13 @@ func (pool *Pool) Generate(ctx context.Context, device generatedassets.RemoteDev
 	}
 	now := pool.clock()
 	expires, timeoutSeconds := jobExpiry(ctx, now)
-	if err := pool.sources.Register(sourceID, device.Worker, jobID, input, expires); err != nil {
+	// The relay asks for no range larger than its largest window.
+	if err := pool.sources.RegisterBounded(sourceID, device.Worker, jobID, input, expires, relayMaxWindow); err != nil {
 		return err
 	}
 	defer func() {
 		usage := pool.sources.RevokeUsage(sourceID)
+		sourceRead = usage.Requests > 0
 		slog.Info("remote generation source reads", "worker", device.Worker, "asset_type", job.AssetType,
 			"executor", device.Backend, "source_requests", usage.Requests, "source_bytes", usage.Bytes,
 			"source_size", usage.FileSize, "duration_ms", pool.clock().Sub(now).Milliseconds())
@@ -214,6 +240,15 @@ func (pool *Pool) receiveGenerated(ctx context.Context, response *http.Response,
 	placed, exited := false, false
 	var exitErr error
 	outputPattern := regexp.MustCompile("^" + regexp.QuoteMeta(filepath.Base(output)) + "$")
+	// The file is held in a private folder beside the output until the
+	// worker's exit says the job succeeded; only then is it renamed to the
+	// output, which the caller validates as it validates local output.
+	staging, err := os.MkdirTemp(filepath.Dir(output), ".remote-")
+	if err != nil {
+		return fmt.Errorf("stage remote output: %w", err)
+	}
+	defer os.RemoveAll(staging)
+	staged := filepath.Join(staging, filepath.Base(output))
 	handler := FrameHandler{
 		OnStdout:    func([]byte) error { resetIdle(); return nil },
 		OnStderr:    func([]byte) error { resetIdle(); return nil },
@@ -226,7 +261,7 @@ func (pool *Pool) receiveGenerated(ctx context.Context, response *http.Response,
 			if size > maxBytes {
 				return fmt.Errorf("%w: %q is %d bytes, over %d", errPlacementRejected, name, size, maxBytes)
 			}
-			if err := placeFile(ctx, filepath.Dir(output), filepath.Base(output), outputPattern, size, body,
+			if err := placeFile(ctx, staging, filepath.Base(output), outputPattern, size, body,
 				resetIdle); err != nil {
 				return err
 			}
@@ -273,5 +308,43 @@ func (pool *Pool) receiveGenerated(ctx context.Context, response *http.Response,
 	if !placed {
 		return fmt.Errorf("remote worker %s returned no output", workerName)
 	}
+	// The exit ends the stream: only a heartbeat the worker's writer sent
+	// as it closed may follow it.
+	trailing := FrameHandler{
+		OnStdout:    func([]byte) error { return errFramesAfterExit },
+		OnStderr:    func([]byte) error { return errFramesAfterExit },
+		OnHeartbeat: func() error { return nil },
+		OnFile:      func(string, int64, io.Reader) error { return errFramesAfterExit },
+		OnExit:      func(ExitPayload) error { return errFramesAfterExit },
+	}
+	for {
+		_, err := ReadFrame(response.Body, trailing)
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, errFramesAfterExit) {
+			return fmt.Errorf("%w: remote worker %s sent frames after its exit", errPlacementRejected, workerName)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if timedOut.Load() {
+			pool.markDown(workerName, "worker went silent")
+			return fmt.Errorf("remote worker %s went silent", workerName)
+		}
+		if !errors.Is(err, io.EOF) {
+			// A stream cut inside a frame after the exit is not one that
+			// ended: the job is not trusted.
+			return fmt.Errorf("%w: remote worker %s broke off its stream after its exit: %w", errPlacementRejected,
+				workerName, err)
+		}
+		break
+	}
+	if err := os.Rename(staged, output); err != nil {
+		return fmt.Errorf("place remote output: %w", err)
+	}
 	return nil
 }
+
+// errFramesAfterExit refuses a job stream that goes on after its exit frame.
+var errFramesAfterExit = errors.New("frames after the exit")

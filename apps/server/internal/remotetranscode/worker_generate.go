@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
@@ -14,8 +15,55 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
 )
 
-// maxExitMessageBytes bounds a failed generation job's error text.
-const maxExitMessageBytes = 4 << 10
+const (
+	// maxExitMessageBytes bounds a failed generation job's error text.
+	maxExitMessageBytes = 4 << 10
+	// maxGenerationScratchBytes bounds a generation job's folder: the
+	// sprite tiles or preview parts and the output, four times the largest
+	// output a job may return.
+	maxGenerationScratchBytes = 4 * MaxGeneratedVideoBytes
+	// generationScratchInterval is how often a job's folder is measured.
+	generationScratchInterval = time.Second
+)
+
+// errGenerationScratchBudget stops a job whose folder outgrew its budget.
+var errGenerationScratchBudget = errors.New("the job's scratch outgrew its budget")
+
+// watchGenerationScratch measures dir every generationScratchInterval until
+// ctx ends, and stops the job (stop with errGenerationScratchBudget) once its
+// regular files hold more than limit bytes.
+func watchGenerationScratch(ctx context.Context, dir string, limit int64, stop context.CancelCauseFunc) {
+	ticker := time.NewTicker(generationScratchInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if used := directoryBytes(dir); used > limit {
+			stop(fmt.Errorf("%w: %d bytes, over %d", errGenerationScratchBudget, used, limit))
+			return
+		}
+	}
+}
+
+// directoryBytes is the size of the regular files under dir.
+func directoryBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.Type().IsRegular() {
+			if info, infoErr := entry.Info(); infoErr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
 
 // handleGenerate runs a generation job: one still, hover preview or sprite
 // sheet, made by the worker's own generators (never FFmpeg arguments from the
@@ -60,6 +108,23 @@ func (worker *Worker) handleGenerate(writer http.ResponseWriter, request *http.R
 		writeJSONError(writer, http.StatusServiceUnavailable, "worker keeps its last job slot for playback")
 		return
 	}
+	// One generation job per device, held until its generator has returned:
+	// the server's own slot ends with its request, while a job it gave up
+	// on can still be winding down here.
+	device := generateReq.Selector
+	if device == "" {
+		device = generateReq.Backend
+	}
+	if worker.generating[device] {
+		worker.mu.Unlock()
+		writer.Header().Set("Retry-After", "1")
+		writeJSONError(writer, http.StatusServiceUnavailable, "the device is running another generation job")
+		return
+	}
+	if worker.generating == nil {
+		worker.generating = make(map[string]bool)
+	}
+	worker.generating[device] = true
 	worker.active[generateReq.JobID] = cancelJob
 	worker.jobsWG.Add(1)
 	worker.mu.Unlock()
@@ -70,6 +135,7 @@ func (worker *Worker) handleGenerate(writer http.ResponseWriter, request *http.R
 		_ = os.RemoveAll(jobDir)
 		worker.mu.Lock()
 		delete(worker.active, generateReq.JobID)
+		delete(worker.generating, device)
 		worker.mu.Unlock()
 		worker.jobsWG.Done()
 	}()
@@ -78,7 +144,12 @@ func (worker *Worker) handleGenerate(writer http.ResponseWriter, request *http.R
 		return
 	}
 	worker.relay.RegisterWindowed(generateReq.JobID, generateReq.SourceID)
-	generationCtx, err := mediaexec.WithRemoteSource(jobCtx, worker.relay.JobURL(generateReq.JobID))
+	// The job's scratch is bounded: a job whose folder grows past
+	// maxGenerationScratchBytes is stopped.
+	budgetCtx, stopBudget := context.WithCancelCause(jobCtx)
+	defer stopBudget(nil)
+	go watchGenerationScratch(budgetCtx, jobDir, maxGenerationScratchBytes, stopBudget)
+	generationCtx, err := mediaexec.WithRemoteSource(budgetCtx, worker.relay.JobURL(generateReq.JobID))
 	if err != nil {
 		writeJSONError(writer, http.StatusInternalServerError, "could not bind the source relay")
 		return
@@ -110,6 +181,9 @@ func (worker *Worker) handleGenerate(writer http.ResponseWriter, request *http.R
 	case <-streamWriter.failed():
 		cancelJob()
 		generateErr = <-done
+	}
+	if cause := context.Cause(budgetCtx); errors.Is(cause, errGenerationScratchBudget) {
+		generateErr = fmt.Errorf("%w: %w", generatedassets.ErrInvalidOutput, cause)
 	}
 	usage := worker.relay.Usage(generateReq.JobID)
 	if generateErr == nil && !streamWriter.hasFailed() {

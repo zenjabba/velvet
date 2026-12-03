@@ -36,7 +36,9 @@ func newWindowedJob(t *testing.T, size int) *windowedJob {
 	}
 	job := &windowedJob{registry: NewSourceRegistry(), jobID: strings.Repeat("j", 32),
 		sourceID: strings.Repeat("s", 43), content: content}
-	if err := job.registry.Register(job.sourceID, "gpu1", job.jobID, sourcePath, time.Now().Add(time.Hour)); err != nil {
+	// As the pool registers a generation job's source: bounded ranges only.
+	if err := job.registry.RegisterBounded(job.sourceID, "gpu1", job.jobID, sourcePath, time.Now().Add(time.Hour),
+		relayMaxWindow); err != nil {
 		t.Fatal(err)
 	}
 	upstream := httptest.NewServer(SourceHandler(job.registry,
@@ -148,8 +150,9 @@ func TestWindowedRelayReadsLittlePastAStreamFFmpegLeaves(t *testing.T) {
 
 func TestWindowedRelayPastTheEndAndAfterTheJob(t *testing.T) {
 	job := newWindowedJob(t, 100_000)
-	if status, contentRange, _ := job.get(t, 100_000, 165_535); status != http.StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("a range past the end: status %d, Content-Range %q", status, contentRange)
+	if status, contentRange, body := job.get(t, 100_000, 165_535); status != http.StatusRequestedRangeNotSatisfiable ||
+		contentRange != "bytes */100000" || len(body) != 0 {
+		t.Fatalf("a range past the end: status %d, Content-Range %q, %d bytes", status, contentRange, len(body))
 	}
 	if status, _, body := job.get(t, 0, 65535); status != http.StatusPartialContent || len(body) != 65536 {
 		t.Fatalf("first range: status %d, %d bytes", status, len(body))
