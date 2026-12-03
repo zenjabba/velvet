@@ -405,6 +405,7 @@ func TestWorkerAndServerEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer dropWorker.Close()
+		dropWorker.heartbeatInterval = 100 * time.Millisecond
 		_ = dropWorker.WaitReady(readyCtx)
 		dropSrv := httptest.NewServer(dropWorker.Handler())
 

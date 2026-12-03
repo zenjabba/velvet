@@ -20,9 +20,9 @@ import (
 )
 
 const (
-	pollInterval    = 30 * time.Second
-	pollTimeout     = 5 * time.Second
-	maxCapsBytes    = 1 << 20 // 1 MiB
+	pollInterval = 30 * time.Second
+	pollTimeout  = 5 * time.Second
+	maxCapsBytes = 1 << 20 // 1 MiB
 )
 
 type workerState int

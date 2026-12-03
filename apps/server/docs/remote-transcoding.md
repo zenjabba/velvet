@@ -31,10 +31,10 @@ manifest and segment to clients.
    Local GPUs remain preferred over remote GPUs of the same tier.
 3. **Job start:** when playback selects a remote encoder, the server registers the source file in
    its per-job source registry under a fresh opaque `sourceId`, rewrites the FFmpeg input argument
-   to the fixed placeholder `velvet-source://input`, strips the `remote:<worker>:` prefix from
+   to the fixed placeholder `velvet-remote-source:`, strips the `remote:<worker>:` prefix from
    device arguments, and sends a signed `POST /v1/jobs` request to the worker.
 4. **Source reads:** the worker opens an isolated per-job scratch directory and starts a loopback
-   HTTP relay on `127.0.0.1:0` for that job. It rewrites `velvet-source://input` to the loopback
+   HTTP relay on `127.0.0.1:0` for that job. It rewrites `velvet-remote-source:` to the loopback
    relay URL and runs FFmpeg. As FFmpeg issues `GET`/`HEAD` and `Range`/`If-Range` requests (for
    example reading the MP4 `moov` atom, seeking to `-ss`, and streaming elementary frames), the
    relay forwards each request as a signed request to the server's source listener (`/v1/source/<id>`).
@@ -69,14 +69,14 @@ manifest and segment to clients.
   re-checks the file's size and modification time on every read and returns `404` if the file
   changed, expired, was revoked, or is requested by another worker.
 - **Protocol and demuxer confinement:** normal server FFmpeg invocations keep the strict local
-  `file,pipe` protocol whitelist. Only `internal/remotetranscode` may call `mediaexec.RemoteFFmpeg`
-  (enforced by a deployment contract test), which widens the protocol whitelist strictly to
-  `file,pipe,http,tcp` for the loopback relay while keeping `https`, `hls`, `crypto`, `concat`,
-  `data`, and `subfile` disallowed, setting `-format_whitelist` to exclude container playlists such
-  as `hls`, and rejecting any caller-supplied `-protocol_whitelist`, `-protocol_blacklist`, or
-  `-format_whitelist`.
+  `file,crypto,data` protocol whitelist. Only `internal/remotetranscode` may call
+  `mediaexec.RemoteFFmpeg` (enforced by a deployment contract test), which opens the single
+  loopback relay input under `-protocol_whitelist http,tcp` while keeping `https`, `hls`,
+  `crypto`, `concat`, `data`, and `subfile` disallowed, setting `-format_whitelist` to single-file
+  media demuxers so playlist demuxers such as `hls` cannot open nested URLs, and rejecting any
+  caller-supplied `-protocol_whitelist`, `-protocol_blacklist`, or `-format_whitelist`.
 - **Output confinement:** the server accepts only flat relative filenames (no path separators, no
-  `.`, `..`, NUL bytes, leading dot, or `.tmp` suffix; at most 128 bytes) that also match the job's
+  `.`, `..`, NUL bytes, leading dot, or `.tmp` suffix; at most 255 bytes) that also match the job's
   allowlist regex (`^(media\.m3u8|init\.mp4|segment-[0-9]{6,}\.m4s)$`) and stays within a 512 MiB
   per-file cap.
 - **No worker-supplied URLs or redirects:** the server only connects to URLs from
@@ -166,9 +166,9 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 ## Failure and fallback behaviour
 
 - **Runtime mismatch or unready worker:** the pool rejects workers whose protocol version differs,
-  whose probes are still running (`ready: false`), or whose FFmpeg runtime does not match the
-  server's packaged build (and logs the reason). Once the worker finishes probing or is upgraded,
-  the next 30-second poll accepts it automatically.
+  whose probes are still running (`ready: false`), or whose FFmpeg version or build configuration
+  does not match the server's identified FFmpeg runtime (and logs the reason). Once the worker
+  finishes probing or is upgraded, the next 30-second poll accepts it automatically.
 - **Worker unreachable, disconnected, or stalled:** a connection failure, mid-stream disconnect, or
   30-second frame-idle timeout (heartbeats arrive every 5 seconds while FFmpeg runs) fails the
   remote command, revokes the source grant, and immediately marks the worker down until a
@@ -202,8 +202,8 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 
 - Only playback video transcodes are offloaded; background jobs (fingerprints, thumbnails, sprites,
   previews, seek videos, cached renditions) still run on the server host.
-- Server and worker should run the same packaged FFmpeg build; mixed versions are rejected unless
-  the server itself runs an operator-supplied FFmpeg build.
+- Server and worker must run an FFmpeg with matching version and build configuration (keep both
+  hosts on the same `VELVET_VERSION` image release).
 - Workers are statically configured in `VELVET_REMOTE_TRANSCODE_WORKERS`; changing the worker list
   or rotating keys requires restarting the server (and the affected worker).
 

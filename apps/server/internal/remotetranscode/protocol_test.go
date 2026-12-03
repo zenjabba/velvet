@@ -90,7 +90,7 @@ func TestReadFrameRejectsMalformedStreams(t *testing.T) {
 	}
 
 	cases := map[string][]byte{
-		"unknown type":          append(makeHeader('Z', 0)),
+		"unknown type":          makeHeader('Z', 0),
 		"oversized stdout":      makeHeader(FrameStdout, MaxStreamChunkBytes+1),
 		"oversized stderr":      makeHeader(FrameStderr, MaxStreamChunkBytes+1),
 		"non-empty heartbeat":   append(makeHeader(FrameHeartbeat, 1), 'x'),
