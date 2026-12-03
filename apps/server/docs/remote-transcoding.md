@@ -57,8 +57,9 @@ manifest and segment to clients.
 - **Per-worker symmetric keys and HMAC-SHA256:** every worker has its own pre-shared key (at least
   32 characters). Every request in both directions (`server-to-worker` and `worker-to-server`) is
   signed in `Authorization: Velvet-HMAC-SHA256 key=<worker>,ts=<unix>,nonce=<nonce>,sig=<sig>` over
-  the protocol version, direction, HTTP method, request URI, Unix timestamp, 128-bit random nonce,
-  and SHA-256 of the request body. Requests outside a ±120 second clock window or carrying a
+  the protocol version, worker name, direction, HTTP method, request URI, Unix timestamp, 128-bit
+  random nonce, and SHA-256 of the request body. The server refuses a configuration in which two
+  workers share a key, since the key is what proves a worker's name. Requests outside a ±120 second clock window or carrying a
   previously seen nonce (tracked in a bounded 100,000-entry, 5-minute replay cache that fails
   closed if full) are rejected with `401`.
 - **Mutual response proof:** every authenticated response carries a `Velvet-Proof` header containing
@@ -66,8 +67,9 @@ manifest and segment to clients.
   verified in constant time before any capabilities, job frames, or source bytes are trusted.
 - **Scoped source grants:** each `sourceId` grants read access to exactly one local file, for one
   job, to one named worker, until the job finishes (or its bounded TTL expires). The server
-  re-checks the file's size and modification time on every read and returns `404` if the file
-  changed, expired, was revoked, or is requested by another worker.
+  re-checks the file's identity, size and modification time on every request and returns `404` if
+  the file changed, the grant expired or was revoked, or another worker asks. Ending a grant also
+  cuts the reads already in flight under it.
 - **Protocol and demuxer confinement:** normal server FFmpeg invocations keep the strict local
   `file,crypto,data` protocol whitelist. Only `internal/remotetranscode` may call
   `mediaexec.RemoteFFmpeg` (enforced by a deployment contract test), which opens the single
@@ -78,12 +80,29 @@ manifest and segment to clients.
 - **Output confinement:** the server accepts only flat relative filenames (no path separators, no
   `.`, `..`, NUL bytes, leading dot, or `.tmp` suffix; at most 255 bytes) that also match the job's
   allowlist regex (`^(media\.m3u8|init\.mp4|segment-[0-9]{6,}\.m4s)$`) and stays within a 512 MiB
-  per-file cap.
+  per-file cap. Each file is written as `<name>.tmp` in the run's own stage directory and renamed
+  into place.
+- **Playlists are checked before they are placed:** with a local FFmpeg the server wrote the
+  playlist itself; a worker's playlist is held to what FFmpeg's HLS muxer writes. It must be at
+  most 8 MiB of LF-terminated text, may carry only the muxer's own tags, and may name only this
+  job's output files in its segment lines and `EXT-X-MAP` (no other playlist, path or URL). So no
+  URI a worker chose reaches a viewer's player or the server's own FFprobe.
+- **What the worker trusts:** the worker runs the FFmpeg arguments the server sends, as the server
+  runs its own; it holds them only to the single loopback input above. Whoever holds a worker's key
+  can therefore run FFmpeg as the worker user. Confine the worker as `compose.worker.yaml` does: a
+  non-root user, a read-only root filesystem, no capabilities, `no-new-privileges`, one render
+  node, the scratch directory as its only writable storage, and outbound traffic limited to the
+  server. Treat the keys file like any other server secret.
+- **Bounded I/O:** the worker reads a job request for at most 30 seconds and gives each frame it
+  writes 2 minutes, so a peer that stops reading frees the job's slot, scratch files and FFmpeg.
 - **No worker-supplied URLs or redirects:** the server only connects to URLs from
   `VELVET_REMOTE_TRANSCODE_WORKERS`, and the worker only connects to
   `VELVET_TRANSCODE_WORKER_SERVER_URL`. Neither side follows HTTP redirects.
-- **TLS vs. plain HTTP:** plain HTTP is supported **only** for a trusted private LAN or an
-  encrypted overlay/VPN between the server and GPU hosts. On any shared or untrusted network,
+- **TLS vs. plain HTTP:** the HMAC authenticates each request and proves who answered, but it does
+  not protect a response's body: on plain HTTP, anyone who can modify traffic between the hosts
+  can alter capabilities, media and exit status, and can read the media and request metadata.
+  Plain HTTP is therefore supported **only** for a trusted private LAN or an encrypted overlay/VPN
+  between the server and GPU hosts. On any shared or untrusted network,
   configure TLS certificates and CA bundles on both sides (`VELVET_REMOTE_TRANSCODE_SOURCE_TLS_*`,
   `VELVET_REMOTE_TRANSCODE_CA_FILE`, `VELVET_TRANSCODE_WORKER_TLS_*`, and
   `VELVET_TRANSCODE_WORKER_CA_FILE`).
@@ -149,11 +168,15 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
 1. Copy `deploy/compose/compose.worker.yaml` to the GPU host and write the worker's single key to a
    private file (mode `0400`, owned by the container's `PUID:PGID`).
 2. Identify the GPU render node and its owning group (`ls -l /dev/dri/renderD*` and
-   `stat -c %g /dev/dri/renderD128`) and set `VELVET_RENDER_DEVICE` and `VELVET_RENDER_GID` (or
-   configure NVIDIA Container Toolkit for NVIDIA GPUs).
+   `stat -c %g /dev/dri/renderD<N>`) and set `VELVET_RENDER_DEVICE` and `VELVET_RENDER_GID` (or
+   configure NVIDIA Container Toolkit for NVIDIA GPUs). The node keeps its host path inside the
+   container, so a worker whose GPU is `/dev/dri/renderD129` reports that selector, and the server
+   lists it as `remote:<worker>:/dev/dri/renderD129`. `VELVET_HARDWARE_DEVICES` on the worker uses
+   the same path. Nothing assumes `renderD128`.
 3. Point `VELVET_TRANSCODE_WORKER_SCRATCH_PATH` at a dedicated scratch directory (for example on an
    NVMe drive) owned by `PUID:PGID`. At startup the worker verifies scratch directory ownership and
-   removes any stale `job-*` directories left by a previous crash. Because media segments are
+   removes everything under `<scratch>/jobs`: the job directories a crashed or killed worker
+   (SIGKILL, out of memory, host reboot) left behind. A clean shutdown removes its own. Because media segments are
    deleted as soon as they are streamed to the server, steady-state scratch usage stays small even
    for long films.
 4. Bind `VELVET_TRANSCODE_WORKER_PUBLISH` to the GPU host's LAN interface (for example
@@ -206,6 +229,13 @@ The worker also honors `VELVET_FFMPEG_PATH`, `VELVET_FFPROBE_PATH`, `VELVET_HARD
   hosts on the same `VELVET_VERSION` image release).
 - Workers are statically configured in `VELVET_REMOTE_TRANSCODE_WORKERS`; changing the worker list
   or rotating keys requires restarting the server (and the affected worker).
+- The replay cache is in memory: a request captured on the wire can be accepted once more by a
+  server or worker that restarted within the ±120 second window. A replayed job request names a
+  source grant the restarted server no longer has, so it fails at its first read.
+- Output is bounded per file (512 MiB, playlists 8 MiB), not per job: a faulty worker can still
+  write many valid segments, as a faulty local FFmpeg can. Watch the stage volume's free space.
+- After a stall pauses a remote device, the server's recovery probe cannot reach it, so the device
+  page can keep showing the outage. The device itself is used again once its cooldown ends.
 
 ## Wire protocol v1 summary
 

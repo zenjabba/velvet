@@ -6,7 +6,7 @@
 #
 # Find the GPU render node and its owning host group (Intel/AMD VAAPI, QSV, AMF):
 #   ls -l /dev/dri/
-#   stat -c %g /dev/dri/renderD128
+#   stat -c %g /dev/dri/renderD<N>     # the node you set as VELVET_RENDER_DEVICE
 # For NVIDIA GPUs, replace devices/group_add with the NVIDIA Container Toolkit runtime
 # (apps/server/deploy/compose/accelerators.md).
 #
@@ -37,8 +37,10 @@ services:
       VELVET_PLAYBACK_SOFTWARE_THREADS: "${VELVET_PLAYBACK_SOFTWARE_THREADS:-}"
       VELVET_LOG_LEVEL: "${VELVET_LOG_LEVEL:-info}"
       TMPDIR: /tmp
+    # The node keeps its host path inside the container, so the worker reports the same
+    # selector the host uses (for example /dev/dri/renderD129 on a host with several GPUs).
     devices:
-      - "${VELVET_RENDER_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128:rw"
+      - "${VELVET_RENDER_DEVICE:-/dev/dri/renderD128}:${VELVET_RENDER_DEVICE:-/dev/dri/renderD128}:rw"
     group_add:
       - "${VELVET_RENDER_GID:?Set VELVET_RENDER_GID to the host group that owns the render node}"
     ports:

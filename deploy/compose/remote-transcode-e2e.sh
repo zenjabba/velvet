@@ -57,6 +57,9 @@ compose() {
 cleanup() {
   if [ -f "$E2E_ENV" ]; then
     compose down -v --remove-orphans >/dev/null 2>&1 || true
+    # PostgreSQL and Valkey own their data directories as their container users;
+    # remove those as root in the init image the stack already uses.
+    compose run --rm -T --no-deps --entrypoint rm data-init -rf /data/postgres /data/valkey >/dev/null 2>&1 || true
   fi
   if [ "$BUILT_SERVER_IMAGE" -eq 1 ]; then
     docker image rm -f "$SERVER_IMAGE" >/dev/null 2>&1 || true
@@ -64,7 +67,8 @@ cleanup() {
   if [ "$BUILT_WEB_IMAGE" -eq 1 ]; then
     docker image rm -f "$WEB_IMAGE" >/dev/null 2>&1 || true
   fi
-  rm -rf "$E2E_ROOT"
+  # Cleanup never changes the result the run already reached.
+  rm -rf "$E2E_ROOT" 2>/dev/null || printf 'WARN: could not remove %s\n' "$E2E_ROOT" >&2
 }
 trap cleanup EXIT INT TERM
 
