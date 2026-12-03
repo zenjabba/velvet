@@ -86,12 +86,18 @@ type Config struct {
 	// No environment variable sets it. Every hardware pHash is still
 	// confirmed in software on its own source.
 	HardwareVerification bool
+	// Remote, when set, sends still thumbnails, hover previews and scrubber
+	// sprites to remote workers' devices before this host's executors (see
+	// remote.go). Nil runs everything here.
+	Remote RemoteGenerator
 }
 type Service struct {
 	repository Repository
 	config     Config
 	planner    Planner
 	clip       Generator
+	// remote is the remote workers' transport, Config.Remote until SetRemote.
+	remote remoteSlot
 
 	// hardwareDecode sends decodes to software for a cooldown after a
 	// hardware decode stalled (see hardware_decode.go).
@@ -398,6 +404,7 @@ func NewWithPlanner(repository Repository, config Config, planner Planner) *Serv
 	}
 	service := &Service{repository: repository, config: config, planner: planner,
 		clip: ffmpegGenerator{path: config.FFmpegPath, probePath: config.FFprobePath}}
+	service.SetRemote(config.Remote)
 	service.hardwareDecode.stallTimeout = config.HardwareDecodeStallTimeout
 	service.hardwareDecode.shared = config.HardwareStall
 	service.removeStaleSnapshots()
@@ -647,9 +654,23 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 		// candidate is the GPU a background decode's plan starts on; the
 		// measured choice may still move the work to software (graph_speed.go).
 		var candidate *backgroundCandidate
+		// remote are the workers' devices this job tries first (remote.go).
+		remote := service.remoteExecutors(ctx, generationParams)
 		if work.Asset.Type == string(storage.SeekAssetVideo) || work.Asset.Type == string(storage.SeekAssetSprite) ||
 			work.Asset.Type == string(storage.SeekAssetPreview) || work.Asset.Type == string(storage.SeekAssetStereoPreview) {
 			plan, candidate = service.hardwareDecodePlanOn(ctx, work.Asset.Type)
+			if len(remote) > 0 {
+				// The measured choice times its decodes on this job's own
+				// source here; with a worker first it would read the source
+				// before the worker does, so this host's plan runs as planned.
+				plan.Executors, candidate = append(remote, plan.Executors...), nil
+			}
+		} else if len(remote) > 0 {
+			// A still thumbnail with a worker: the planner's timed probes
+			// would decode this job's source here before the worker reads
+			// it, so this host's fallback is software, unprobed.
+			plan = ExecutionPlan{Executors: append(remote, PlannedExecutor{Name: "software",
+				CapabilityKey: "software:default:" + work.Asset.Type + ":ffmpeg", Generator: service.clip})}
 		} else if work.Asset.Type == string(storage.SeekAssetFingerprint) && softwareFingerprintRetry(requestContext) {
 			// The retry of an attempt that ended after a GPU attempt: software
 			// only, so it never spends its deadline on the GPU again.
@@ -730,7 +751,7 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 				capabilityKey = capabilityKeyForExecutor(executor.Name)
 			}
 			releaseHeavy := func() {}
-			if !decodesOnHardware(executor) {
+			if _, fromWorker := remoteExecutor(executor); !decodesOnHardware(executor) && !fromWorker {
 				releaseHeavy, err = service.admitSoftwareFallback(ctx, jobID)
 				if err != nil {
 					cleanupInput()
@@ -868,10 +889,12 @@ func (service *Service) Run(ctx context.Context, assetID, jobID string) (storage
 			}
 			// A hardware rendition or preview that fails validation is
 			// retried in software, which decodes the same bytes differently.
+			// So is anything a worker made: this host does not trust it.
 			softwareRetries := work.Asset.Type == "transcoded_rendition" || work.Asset.Type == string(storage.SeekAssetPreview) ||
 				work.Asset.Type == string(storage.SeekAssetStereoPreview) ||
 				work.Asset.Type == string(storage.SeekAssetVideo)
-			if errors.Is(runErr, ErrInvalidOutput) && (!softwareRetries || executor.Name == "software") {
+			_, fromWorker := remoteExecutor(executor)
+			if errors.Is(runErr, ErrInvalidOutput) && !fromWorker && (!softwareRetries || executor.Name == "software") {
 				cleanupInput()
 				return service.fail(ctx, work, jobID, lastFailureCode, runErr, lastRetryable)
 			}

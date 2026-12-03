@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Velvet-Project/velvet-server/internal/generatedassets"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
 )
 
@@ -152,6 +153,56 @@ func TestValidateJobRequest(t *testing.T) {
 				t.Fatalf("%s: expected validation error", name)
 			}
 			if req.SourceID != "" && strings.Contains(err.Error(), req.SourceID) {
+				t.Fatalf("%s: validation error leaked sourceId: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestValidateGenerateRequest(t *testing.T) {
+	still := generatedassets.RemoteJob{AssetType: "thumbnail",
+		Params: generatedassets.RemoteParams{Width: 320, Height: 180, TimestampMS: 12_000}}
+	valid := GenerateRequest{JobID: strings.Repeat("a", 32), SourceID: strings.Repeat("b", 43), TimeoutSeconds: 600,
+		Backend: "vaapi", Selector: "/dev/dri/renderD128", Job: still}
+	if err := ValidateGenerateRequest(valid); err != nil {
+		t.Fatalf("valid generate request rejected: %v", err)
+	}
+	software := valid
+	software.Backend, software.Selector = "software", ""
+	if err := ValidateGenerateRequest(software); err != nil {
+		t.Fatalf("valid software request rejected: %v", err)
+	}
+	for assetType, want := range map[string]string{"thumbnail": "generated.jpg", "sprite": "generated.jpg",
+		"preview": "generated.mp4", "preview_stereo": "generated.mp4", "vtt": "", "transcoded_rendition": ""} {
+		if name, limit := GeneratedOutput(assetType); name != want || (name != "") != (limit > 0) {
+			t.Fatalf("GeneratedOutput(%q) = %q, %d; want %q", assetType, name, limit, want)
+		}
+	}
+	change := func(edit func(*GenerateRequest)) GenerateRequest {
+		request := valid
+		edit(&request)
+		return request
+	}
+	invalidCases := map[string]GenerateRequest{
+		"short jobId":                       change(func(request *GenerateRequest) { request.JobID = "short" }),
+		"bad sourceId":                      change(func(request *GenerateRequest) { request.SourceID = "bad/id" }),
+		"zero timeout":                      change(func(request *GenerateRequest) { request.TimeoutSeconds = 0 }),
+		"an asset type workers do not make": change(func(request *GenerateRequest) { request.Job.AssetType = "vtt" }),
+		"a backend that cannot decode":      change(func(request *GenerateRequest) { request.Backend = "opencl" }),
+		"a software selector":               change(func(request *GenerateRequest) { request.Backend = "software" }),
+		"a selector with a newline": change(func(request *GenerateRequest) {
+			request.Selector = "/dev/dri/renderD128\n-i"
+		}),
+		"a long selector":     change(func(request *GenerateRequest) { request.Selector = strings.Repeat("x", 257) }),
+		"a job out of bounds": change(func(request *GenerateRequest) { request.Job.Params.Width = 20_000 }),
+	}
+	for name, request := range invalidCases {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateGenerateRequest(request)
+			if err == nil {
+				t.Fatalf("%s: expected validation error", name)
+			}
+			if strings.Contains(err.Error(), valid.SourceID) {
 				t.Fatalf("%s: validation error leaked sourceId: %v", name, err)
 			}
 		})

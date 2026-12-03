@@ -193,6 +193,16 @@ func backgroundExecutor(ctx context.Context, executor PlannedExecutor, fingerpri
 	if budget == nil || ctx.Value(cpuAllotmentKey{}) != nil {
 		return ctx, func() {}, nil
 	}
+	if remote, ok := remoteExecutor(executor); ok {
+		// A worker's device, its CPU included, takes one background job at a
+		// time from this host, as a local GPU does; this host's CPU budget
+		// is not spent on it.
+		_, release, err := budget.wait(ctx, remote.device.Key(), 1)
+		if err != nil {
+			return ctx, nil, err
+		}
+		return ctx, release, nil
+	}
 	generator, ok := executor.Generator.(ffmpegGenerator)
 	if ok && generator.hwaccel != "" {
 		_, release, err := budget.wait(ctx, hardwarestall.DeviceKey(generator.hwaccel, generator.device), 1)

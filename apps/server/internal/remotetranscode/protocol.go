@@ -9,12 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Velvet-Project/velvet-server/internal/generatedassets"
+	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaexec"
 )
 
 const (
-	// ProtocolVersion is wire protocol version 1.
-	ProtocolVersion = 1
+	// ProtocolVersion is wire protocol version 2: version 1 and generation
+	// jobs (POST /v1/generate). A server accepts only workers of its own
+	// version.
+	ProtocolVersion = 2
 
 	// Request and frame bounds.
 	MaxJobRequestBytes  = 1 << 20 // 1 MiB
@@ -63,6 +67,9 @@ type CapabilitiesResponse struct {
 	ActiveJobs      int                `json:"activeJobs"`
 	SoftwareThreads int                `json:"softwareThreads"`
 	Devices         []DeviceCapability `json:"devices"`
+	// Generation lists the devices that may take generation jobs, and for
+	// which asset types their graphs passed.
+	Generation []GenerationDevice `json:"generation"`
 }
 
 // JobRequest is the JSON request body of POST /v1/jobs.
@@ -77,6 +84,74 @@ type JobRequest struct {
 type ExitPayload struct {
 	ExitCode int    `json:"exitCode"`
 	Error    string `json:"error"`
+	// Class is a failed generation job's generatedassets.RemoteFailureClass.
+	Class string `json:"class,omitempty"`
+}
+
+// GenerationDevice is a worker device that may take generation jobs.
+type GenerationDevice struct {
+	Backend    string   `json:"backend"`
+	Selector   string   `json:"selector"`
+	DeviceID   string   `json:"deviceId"`
+	AssetTypes []string `json:"assetTypes"`
+}
+
+// GenerateRequest is the JSON request body of POST /v1/generate: one asset,
+// made by the worker's own generators on Backend's device at Selector (or in
+// software), from the one source SourceID grants.
+type GenerateRequest struct {
+	JobID          string                    `json:"jobId"`
+	SourceID       string                    `json:"sourceId"`
+	TimeoutSeconds int                       `json:"timeoutSeconds"`
+	Backend        string                    `json:"backend"`
+	Selector       string                    `json:"selector"`
+	Job            generatedassets.RemoteJob `json:"job"`
+}
+
+// Output bounds of a generation job's one file.
+const (
+	MaxGeneratedImageBytes = 64 << 20  // a still or a sprite sheet
+	MaxGeneratedVideoBytes = 512 << 20 // a hover preview
+)
+
+// GeneratedOutput is the one file a generation job of assetType returns, and
+// its size bound; "" for an asset type workers do not make.
+func GeneratedOutput(assetType string) (name string, maxBytes int64) {
+	switch assetType {
+	case "thumbnail", "sprite":
+		return "generated.jpg", MaxGeneratedImageBytes
+	case "preview", "preview_stereo":
+		return "generated.mp4", MaxGeneratedVideoBytes
+	}
+	return "", 0
+}
+
+// ValidateGenerateRequest checks a POST /v1/generate payload without
+// including the source ID in any error string.
+func ValidateGenerateRequest(request GenerateRequest) error {
+	if !ValidOpaqueID(request.JobID) {
+		return errors.New("jobId must be 22-64 characters of [A-Za-z0-9_-]")
+	}
+	if !ValidOpaqueID(request.SourceID) {
+		return errors.New("sourceId is invalid")
+	}
+	if request.TimeoutSeconds <= 0 {
+		return errors.New("timeoutSeconds must be positive")
+	}
+	if name, _ := GeneratedOutput(request.Job.AssetType); name == "" {
+		return fmt.Errorf("asset type %q is not made remotely", request.Job.AssetType)
+	}
+	if request.Backend == string(hwgraph.Software) {
+		if request.Selector != "" {
+			return errors.New("a software job has no selector")
+		}
+	} else if hwgraph.HWAccel(hwgraph.Backend(request.Backend)) == "" {
+		return fmt.Errorf("backend %q cannot decode", request.Backend)
+	}
+	if len(request.Selector) > 256 || strings.ContainsAny(request.Selector, "\x00\r\n") {
+		return errors.New("selector is invalid")
+	}
+	return request.Job.Validate()
 }
 
 // ValidOpaqueID reports whether value is 22-64 characters of [A-Za-z0-9_-].

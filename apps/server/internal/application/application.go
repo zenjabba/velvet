@@ -382,6 +382,9 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 	// cpuDecodeReady reports each device's proven CPU-decode GPU-encode
 	// graph, for playback's fallback.
 	var cpuDecodeReady func(executor, selector string) bool
+	// setAssetRemote gives generated assets the remote workers, once their
+	// pool exists.
+	var setAssetRemote func(generatedassets.RemoteGenerator)
 	if configuration.FFmpegPath != "" && configuration.GeneratedAssetRoot != "" && configuration.GeneratedAssetTimeout > 0 {
 		generatedAssetService := generatedassets.New(database, generatedassets.Config{FFmpegPath: configuration.FFmpegPath,
 			BackgroundBudget: generatedassets.NewBackgroundBudget(control.BackgroundCPUPercent),
@@ -409,6 +412,7 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 		graphBuild = generatedAssetService.GraphBuild
 		encodeMode = generatedAssetService.PlaybackEncodeMode
 		cpuDecodeReady = generatedAssetService.CPUDecodePlaybackReady
+		setAssetRemote = generatedAssetService.SetRemote
 	}
 	// Which FFmpeg is in use: the packaged one or one the operator supplied. Identified
 	// once (it hashes both binaries), logged once at start, and reported on the admin media-devices
@@ -456,6 +460,10 @@ func startApplication(ctx context.Context, configuration config.Config, info bui
 			return nil, err
 		}
 		remoteRunner = remotePool
+		if setAssetRemote != nil {
+			// Thumbnails, hover previews and scrubbers try the workers first.
+			setAssetRemote(remotePool)
+		}
 		playbackCapabilities = remotePlaybackCapabilities{local: jobService, pool: remotePool}
 		localEncodeMode := encodeMode
 		encodeMode = func(executor, device string) string {

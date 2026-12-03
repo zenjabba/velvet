@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Velvet-Project/velvet-server/internal/generatedassets"
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 	"github.com/Velvet-Project/velvet-server/internal/mediaruntime"
 	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
@@ -74,7 +76,7 @@ func TestPoolAcceptanceRejectionEncodersCapacityAndRecovery(t *testing.T) {
 	w1 := &fakeCapsWorker{
 		key: []byte(testWorkerKeyA),
 		caps: CapabilitiesResponse{
-			Protocol:        1,
+			Protocol:        ProtocolVersion,
 			Worker:          "gpu1",
 			Version:         "dev",
 			Runtime:         RuntimeInfo{Version: "n8.1.3", BuildConfiguration: "--enable-gpl --enable-libx264", Packaged: true},
@@ -87,12 +89,21 @@ func TestPoolAcceptanceRejectionEncodersCapacityAndRecovery(t *testing.T) {
 				// Not in serverBuild encoders -> must be filtered out.
 				{Backend: "nvidia", Selector: "0", DeviceID: "nvidia-000", EncodeMode: "default", CPUDecodeReady: true},
 			},
+			Generation: []GenerationDevice{
+				// One render node: its first backend with the asset type's
+				// graph takes the job.
+				{Backend: "qsv", Selector: "/dev/dri/renderD128", DeviceID: "qsv-111", AssetTypes: []string{"thumbnail", "preview"}},
+				{Backend: "vaapi", Selector: "/dev/dri/renderD128", DeviceID: "vaapi-111", AssetTypes: []string{"thumbnail", "sprite"}},
+				// Neither a decoding backend nor a selector: never offered.
+				{Backend: "software", Selector: "", AssetTypes: []string{"thumbnail"}},
+				{Backend: "vaapi", Selector: "", AssetTypes: []string{"thumbnail"}},
+			},
 		},
 	}
 	w2 := &fakeCapsWorker{
 		key: []byte(testWorkerKeyB),
 		caps: CapabilitiesResponse{
-			Protocol:        1,
+			Protocol:        ProtocolVersion,
 			Worker:          "gpu2",
 			Version:         "dev",
 			Runtime:         RuntimeInfo{Version: "n8.1.3", BuildConfiguration: "--enable-gpl --enable-libx264", Packaged: true},
@@ -147,6 +158,38 @@ func TestPoolAcceptanceRejectionEncodersCapacityAndRecovery(t *testing.T) {
 		t.Fatalf("encoder[1] = %+v", encoders[1])
 	}
 
+	// 2b. Generation devices: one per physical device, the first backend
+	// whose graph passed, then each worker's CPU (Software is set).
+	describe := func(devices []generatedassets.RemoteDevice) string {
+		var parts []string
+		for _, device := range devices {
+			parts = append(parts, device.Worker+"/"+device.Backend+"/"+device.Selector)
+		}
+		return strings.Join(parts, " ")
+	}
+	for assetType, want := range map[string]string{
+		"thumbnail": "gpu1/qsv//dev/dri/renderD128 gpu1/software/ gpu2/software/",
+		"preview":   "gpu1/qsv//dev/dri/renderD128 gpu1/software/ gpu2/software/",
+		"sprite":    "gpu1/vaapi//dev/dri/renderD128 gpu1/software/ gpu2/software/",
+	} {
+		if got := describe(pool.GenerationDevices(assetType)); got != want {
+			t.Fatalf("GenerationDevices(%s) = %q, want %q", assetType, got, want)
+		}
+	}
+	if got := pool.GenerationDevices("thumbnail")[0].Key(); got != "remote:gpu1:/dev/dri/renderD128" {
+		t.Fatalf("remote device key = %q, want the playback key of its render node", got)
+	}
+	// A generation job never takes a worker's last job slot.
+	pool.mu.Lock()
+	pool.byName["gpu1"].activeJobs = 1
+	pool.mu.Unlock()
+	if got := describe(pool.GenerationDevices("thumbnail")); got != "gpu2/software/" {
+		t.Fatalf("GenerationDevices with gpu1's last slot free = %q, want gpu2's CPU only", got)
+	}
+	pool.mu.Lock()
+	pool.byName["gpu1"].activeJobs = 0
+	pool.mu.Unlock()
+
 	// 3. EncodeMode and CPUDecodeReady lookups.
 	if mode, remote := pool.EncodeMode("qsv", "remote:gpu1:/dev/dri/renderD128"); !remote || mode != "low_power_on" {
 		t.Fatalf("EncodeMode(qsv remote) = (%q, %v), want (low_power_on, true)", mode, remote)
@@ -186,7 +229,7 @@ func TestPoolAcceptanceRejectionEncodersCapacityAndRecovery(t *testing.T) {
 
 	// 5. Rejections: protocol, not ready, runtime mismatch.
 	for desc, mutate := range map[string]func(*CapabilitiesResponse){
-		"bad protocol":     func(c *CapabilitiesResponse) { c.Protocol = 2 },
+		"bad protocol":     func(c *CapabilitiesResponse) { c.Protocol = ProtocolVersion + 1 },
 		"not ready":        func(c *CapabilitiesResponse) { c.Ready = false },
 		"runtime mismatch": func(c *CapabilitiesResponse) { c.Runtime.Version = "n7.0.0" },
 	} {

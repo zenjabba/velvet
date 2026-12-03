@@ -61,6 +61,11 @@ type Pool struct {
 	byName      map[string]*workerEntry
 	idleTimeout time.Duration
 	now         func() time.Time
+	// generationSlots holds each remote device's one generation job slot.
+	generationSlots map[string]chan struct{}
+	// onGenerationReads, when set (by tests), is told what each generation
+	// job's grant served.
+	onGenerationReads func(SourceUsage)
 
 	pollCancel context.CancelFunc
 	pollDone   chan struct{}

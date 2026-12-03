@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
@@ -26,6 +27,17 @@ type sourceRegistration struct {
 	// ended closes when the grant is revoked or found expired, ending the
 	// reads already in flight as well as refusing new ones.
 	ended chan struct{}
+	usage *sourceUsage
+}
+
+// SourceUsage is what a grant served: the worker's requests and the bytes
+// read from the source file for them.
+type SourceUsage struct {
+	Requests, Bytes, FileSize int64
+}
+
+type sourceUsage struct {
+	requests, bytes atomic.Int64
 }
 
 // errGrantEnded stops a source read whose grant was revoked or expired.
@@ -38,6 +50,7 @@ type grantReader struct {
 	ended   <-chan struct{}
 	expires time.Time
 	now     func() time.Time
+	usage   *sourceUsage
 }
 
 func (reader *grantReader) live() error {
@@ -56,7 +69,11 @@ func (reader *grantReader) Read(buffer []byte) (int, error) {
 	if err := reader.live(); err != nil {
 		return 0, err
 	}
-	return reader.file.Read(buffer)
+	n, err := reader.file.Read(buffer)
+	if reader.usage != nil {
+		reader.usage.bytes.Add(int64(n))
+	}
+	return n, err
 }
 
 func (reader *grantReader) Seek(offset int64, whence int) (int64, error) {
@@ -120,8 +137,22 @@ func (registry *SourceRegistry) Register(sourceID, worker, jobID, path string, e
 		info:    info,
 		expires: expires,
 		ended:   make(chan struct{}),
+		usage:   &sourceUsage{},
 	}
 	return nil
+}
+
+// RevokeUsage is Revoke, returning what the grant served.
+func (registry *SourceRegistry) RevokeUsage(sourceID string) SourceUsage {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	entry, ok := registry.entries[sourceID]
+	if !ok {
+		return SourceUsage{}
+	}
+	registry.endLocked(sourceID, entry)
+	return SourceUsage{Requests: entry.usage.requests.Load(), Bytes: entry.usage.bytes.Load(),
+		FileSize: entry.info.Size()}
 }
 
 // endLocked removes a grant and ends the reads in flight under it.
@@ -203,7 +234,11 @@ func SourceHandler(registry *SourceRegistry, auth *Authenticator) http.Handler {
 			writer.WriteHeader(http.StatusNotFound)
 			return
 		}
-		source := &grantReader{file: file, ended: entry.ended, expires: entry.expires, now: registry.clock}
+		if request.Method == http.MethodGet && entry.usage != nil {
+			entry.usage.requests.Add(1)
+		}
+		source := &grantReader{file: file, ended: entry.ended, expires: entry.expires, now: registry.clock,
+			usage: entry.usage}
 		http.ServeContent(writer, request, filepath.Base(entry.path), entry.info.ModTime(), source)
 	})
 	return mux
@@ -236,7 +271,9 @@ func StartSourceServer(addr, certFile, keyFile string, registry *SourceRegistry,
 			MinVersion:   tls.VersionTLS12,
 			Certificates: []tls.Certificate{cert},
 		}
-		listener = tls.NewListener(listener, tlsConfig)
+		listener = tls.NewListener(boundedSendListener{Listener: listener, size: sourceSocketBuffer}, tlsConfig)
+	} else {
+		listener = boundedSendListener{Listener: listener, size: sourceSocketBuffer}
 	}
 	httpServer := &http.Server{
 		Handler:           SourceHandler(registry, auth),

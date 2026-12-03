@@ -142,6 +142,7 @@ func (worker *Worker) Handler() http.Handler {
 	mux.HandleFunc("/healthz", worker.handleHealthz)
 	mux.HandleFunc("/v1/capabilities", worker.handleCapabilities)
 	mux.HandleFunc("/v1/jobs", worker.handleJobs)
+	mux.HandleFunc("/v1/generate", worker.handleGenerate)
 	return mux
 }
 
@@ -340,6 +341,7 @@ func (worker *Worker) handleCapabilities(writer http.ResponseWriter, request *ht
 		ActiveJobs:      activeCount,
 		SoftwareThreads: worker.cfg.SoftwareThreads,
 		Devices:         worker.prober.Devices(request.Context()),
+		Generation:      worker.prober.GenerationDevices(request.Context()),
 	}
 	if response.Devices == nil {
 		response.Devices = []DeviceCapability{}
@@ -357,44 +359,54 @@ func writeJSONError(writer http.ResponseWriter, status int, message string) {
 	_ = json.NewEncoder(writer).Encode(map[string]string{"error": message})
 }
 
-func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Request) {
+// readSignedJob reads and authenticates a job request's body and decodes it
+// into target. It answers the request itself when it returns false; every
+// answer after authentication carries Velvet-Proof.
+func (worker *Worker) readSignedJob(writer http.ResponseWriter, request *http.Request,
+	controller *http.ResponseController, target any) bool {
 	if request.Method != http.MethodPost {
 		writer.WriteHeader(http.StatusMethodNotAllowed)
-		return
+		return false
 	}
 	if strings.TrimSpace(request.Header.Get("Authorization")) == "" {
 		writer.WriteHeader(http.StatusUnauthorized)
-		return
+		return false
 	}
-	controller := http.NewResponseController(writer)
 	_ = controller.SetReadDeadline(time.Now().Add(jobRequestReadTimeout))
 	body, err := io.ReadAll(io.LimitReader(request.Body, MaxJobRequestBytes+1))
 	_ = controller.SetReadDeadline(time.Time{})
 	if err != nil {
 		writeJSONError(writer, http.StatusBadRequest, "could not read request body")
-		return
+		return false
 	}
 	if len(body) > MaxJobRequestBytes {
 		writeJSONError(writer, http.StatusBadRequest, "request body exceeds 1 MiB limit")
-		return
+		return false
 	}
 	_, nonce, ok := worker.auth.VerifyRequest(request, DirServerToWorker, body)
 	if !ok {
 		writer.WriteHeader(http.StatusUnauthorized)
-		return
+		return false
 	}
-	// Every response after authentication carries Velvet-Proof.
 	writer.Header().Set(ProofHeader, ComputeProof(worker.cfg.Key, ProofWorkerResponse, nonce))
 
-	var jobReq JobRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&jobReq); err != nil {
+	if err := decoder.Decode(target); err != nil {
 		writeJSONError(writer, http.StatusBadRequest, "invalid job JSON")
-		return
+		return false
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		writeJSONError(writer, http.StatusBadRequest, "request must contain a single JSON object")
+		return false
+	}
+	return true
+}
+
+func (worker *Worker) handleJobs(writer http.ResponseWriter, request *http.Request) {
+	controller := http.NewResponseController(writer)
+	var jobReq JobRequest
+	if !worker.readSignedJob(writer, request, controller, &jobReq) {
 		return
 	}
 	if err := ValidateJobRequest(jobReq); err != nil {

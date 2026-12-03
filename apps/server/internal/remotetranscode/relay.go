@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Velvet-Project/velvet-server/internal/remotetranscodeconfig"
@@ -34,8 +35,9 @@ type Relay struct {
 	listener   net.Listener
 	done       chan struct{}
 
-	mu   sync.RWMutex
-	jobs map[string]string // jobID -> sourceID
+	mu    sync.RWMutex
+	jobs  map[string]string // jobID -> sourceID
+	usage map[string]*relayUsage
 
 	maxResumes   int
 	resumeWindow time.Duration
@@ -54,7 +56,7 @@ func StartRelay(workerName string, key []byte, serverURL, caFile string) (*Relay
 		return nil, err
 	}
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+		DialContext:           boundedReceiveDial(&net.Dialer{Timeout: 3 * time.Second}, sourceSocketBuffer),
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		TLSClientConfig:       tlsCfg,
@@ -69,6 +71,7 @@ func StartRelay(workerName string, key []byte, serverURL, caFile string) (*Relay
 	if err != nil {
 		return nil, fmt.Errorf("listen transcode worker source relay: %w", err)
 	}
+	listener = boundedSendListener{Listener: listener, size: sourceSocketBuffer}
 	relay := &Relay{
 		workerName:   workerName,
 		key:          append([]byte(nil), key...),
@@ -77,6 +80,7 @@ func StartRelay(workerName string, key []byte, serverURL, caFile string) (*Relay
 		listener:     listener,
 		done:         make(chan struct{}),
 		jobs:         make(map[string]string),
+		usage:        make(map[string]*relayUsage),
 		maxResumes:   defaultRelayMaxResumes,
 		resumeWindow: defaultRelayResumeWindow,
 		retryDelay:   defaultRelayRetryDelay,
@@ -104,18 +108,71 @@ func (relay *Relay) JobURL(jobID string) string {
 	return "http://" + relay.Addr() + "/jobs/" + jobID + "/source"
 }
 
-// Register binds jobID to sourceID while the job is active.
+// Register binds jobID to sourceID while the job is active; FFmpeg's reads
+// pass through as it asks for them.
 func (relay *Relay) Register(jobID, sourceID string) {
+	relay.register(jobID, sourceID, false)
+}
+
+func (relay *Relay) register(jobID, sourceID string, windowed bool) {
 	relay.mu.Lock()
 	relay.jobs[jobID] = sourceID
+	if relay.usage == nil {
+		relay.usage = make(map[string]*relayUsage)
+	}
+	usage := &relayUsage{}
+	if windowed {
+		usage.streams = newReadStreams()
+	}
+	relay.usage[jobID] = usage
 	relay.mu.Unlock()
 }
 
-// Unregister removes jobID so future requests for it return 404.
+// Unregister removes jobID so future requests for it return 404, and closes
+// its open source windows.
 func (relay *Relay) Unregister(jobID string) {
 	relay.mu.Lock()
+	usage := relay.usage[jobID]
 	delete(relay.jobs, jobID)
+	delete(relay.usage, jobID)
 	relay.mu.Unlock()
+	if usage != nil && usage.streams != nil {
+		usage.streams.closeAll()
+	}
+}
+
+// RelayUsage is what one job read through the relay: FFmpeg's requests, the
+// bytes received from the source server and the bytes passed on to FFmpeg.
+type RelayUsage struct {
+	Requests, UpstreamBytes, DeliveredBytes int64
+}
+
+type relayUsage struct {
+	requests, upstreamBytes, deliveredBytes atomic.Int64
+	// streams, for a generation job, are its open source windows
+	// (relay_window.go); nil passes every read through.
+	streams *readStreams
+}
+
+// Usage is jobID's reads so far; zero once it is unregistered.
+func (relay *Relay) Usage(jobID string) RelayUsage {
+	relay.mu.RLock()
+	usage := relay.usage[jobID]
+	relay.mu.RUnlock()
+	if usage == nil {
+		return RelayUsage{}
+	}
+	return RelayUsage{Requests: usage.requests.Load(), UpstreamBytes: usage.upstreamBytes.Load(),
+		DeliveredBytes: usage.deliveredBytes.Load()}
+}
+
+func (relay *Relay) usageOf(jobID string) *relayUsage {
+	relay.mu.RLock()
+	defer relay.mu.RUnlock()
+	if usage := relay.usage[jobID]; usage != nil {
+		return usage
+	}
+	return &relayUsage{}
 }
 
 // Close shuts down the loopback relay and releases upstream connections.
@@ -165,6 +222,13 @@ func (relay *Relay) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 
 	origRange := request.Header.Get("Range")
 	origIfRange := request.Header.Get("If-Range")
+	usage := relay.usageOf(jobID)
+	if request.Method == http.MethodGet {
+		usage.requests.Add(1)
+		if usage.streams != nil && relay.serveWindowed(writer, request, sourceID, usage) {
+			return
+		}
+	}
 
 	resp, err := relay.fetchUpstream(request.Context(), request.Method, sourceID, origRange, origIfRange)
 	if err != nil {
@@ -231,10 +295,12 @@ func (relay *Relay) ServeHTTP(writer http.ResponseWriter, request *http.Request)
 	for {
 		n, readErr := currentBody.Read(buffer)
 		if n > 0 {
+			usage.upstreamBytes.Add(int64(n))
 			if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
 				return
 			}
 			copied += int64(n)
+			usage.deliveredBytes.Add(int64(n))
 		}
 		if readErr == nil {
 			continue

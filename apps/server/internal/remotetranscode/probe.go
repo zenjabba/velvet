@@ -12,8 +12,9 @@ import (
 	"github.com/Velvet-Project/velvet-server/internal/hwgraph"
 )
 
-// WorkerProber senses and probes local hardware playback encoders on a worker
-// using generatedassets.New without a database repository.
+// WorkerProber senses and probes the worker's devices with
+// generatedassets.New without a database repository, and runs generation
+// jobs with the same service.
 type WorkerProber struct {
 	service *generatedassets.Service
 	breaker *hardwarestall.Breaker
@@ -21,25 +22,23 @@ type WorkerProber struct {
 }
 
 // NewWorkerProber builds a worker-only generatedassets service rooted in
-// scratchDir/probe and configured to probe only playback graphs.
+// scratchDir/probe.
 func NewWorkerProber(ffmpegPath, ffprobePath, scratchDir string, hardwareDevices []hwgraph.DeviceSelector) (*WorkerProber, error) {
 	probeDir := filepath.Join(scratchDir, "probe")
 	if err := os.MkdirAll(probeDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create worker probe directory: %w", err)
 	}
 	breaker := hardwarestall.New(0)
-	// Pinning BackgroundDevice to software tells WarmGraphProbes to skip
-	// generated-asset background graphs (thumbnails, sprites, previews, seek
-	// video) and probe only PlaybackTranscode and PlaybackEncode.
-	// The sensing and graph-probing paths never touch the repository.
+	// WarmGraphProbes probes every graph, the generated-asset ones too, so
+	// GenerationDevices knows which asset types each device may make. The
+	// sensing, graph-probing and generation paths never touch the repository.
 	service := generatedassets.New(nil, generatedassets.Config{
-		FFmpegPath:       ffmpegPath,
-		FFprobePath:      ffprobePath,
-		PersistentRoot:   probeDir,
-		RuntimeRoot:      probeDir,
-		HardwareStall:    breaker,
-		HardwareDevices:  hardwareDevices,
-		BackgroundDevice: hwgraph.DeviceSelector{Backend: hwgraph.Software},
+		FFmpegPath:      ffmpegPath,
+		FFprobePath:     ffprobePath,
+		PersistentRoot:  probeDir,
+		RuntimeRoot:     probeDir,
+		HardwareStall:   breaker,
+		HardwareDevices: hardwareDevices,
 	})
 	return &WorkerProber{service: service, breaker: breaker}, nil
 }
@@ -80,6 +79,28 @@ func (prober *WorkerProber) Devices(ctx context.Context) []DeviceCapability {
 		})
 	}
 	return devices
+}
+
+// GenerationDevices returns the devices that may take generation jobs, with
+// the asset types whose graphs passed on each; none before startup probes
+// complete.
+func (prober *WorkerProber) GenerationDevices(ctx context.Context) []GenerationDevice {
+	if !prober.ready.Load() {
+		return []GenerationDevice{}
+	}
+	devices := []GenerationDevice{}
+	for _, device := range prober.service.GenerationDevices(ctx) {
+		devices = append(devices, GenerationDevice{Backend: device.Backend, Selector: device.Selector,
+			DeviceID: device.DeviceID, AssetTypes: device.AssetTypes})
+	}
+	return devices
+}
+
+// Generate makes job's asset with backend's device at selector, or in
+// software; see generatedassets.Service.GenerateRemoteJob.
+func (prober *WorkerProber) Generate(ctx context.Context, backend, selector, input, output string,
+	job generatedassets.RemoteJob) error {
+	return prober.service.GenerateRemoteJob(ctx, backend, selector, input, output, job)
 }
 
 // Close stops running probes, cleans up the probe clip, and shuts down the

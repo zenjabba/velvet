@@ -10,7 +10,10 @@
 // Only a remote transcode worker's job widens the whitelist, through RemoteFFmpeg /
 // RemoteFFmpegArgs, and only for the one loopback HTTP URL its local source relay serves: it opens
 // that single input under -protocol_whitelist http,tcp and -format_whitelist restricted to
-// single-file media demuxers so no manifest input can make FFmpeg fetch other URLs.
+// single-file media demuxers so no manifest input can make FFmpeg fetch other URLs. A remote
+// generation job runs Velvet's own asset generators on the worker with a context from
+// WithRemoteSource: FFmpeg and FFprobe then open each RemoteSourceInput input as that one relay URL
+// under the same two lists, and every other input (frame tiles, preview parts) stays local.
 //
 // Build every ffmpeg and ffprobe command with FFmpeg, FFprobe or RemoteFFmpeg (or, when a wrapper
 // such as nice runs the tool, with FFmpegArgs, FFprobeArgs or RemoteFFmpegArgs); a contract test
@@ -154,14 +157,82 @@ func FFprobeArgs(arguments []string, limits ...int) []string {
 	return append(options, arguments...)
 }
 
-// FFmpeg is exec.CommandContext for the ffmpeg at path, with every input whitelisted.
+// FFmpeg is exec.CommandContext for the ffmpeg at path, with every input whitelisted. Under
+// WithRemoteSource each RemoteSourceInput input opens the relay URL instead.
 func FFmpeg(ctx context.Context, path string, arguments ...string) *exec.Cmd {
-	return exec.CommandContext(ctx, path, FFmpegArgs(arguments, ThreadLimit(ctx))...)
+	resolved := FFmpegArgs(arguments, ThreadLimit(ctx))
+	if sourceURL := remoteSource(ctx); sourceURL != "" {
+		resolved = remoteSourceInputs(resolved, sourceURL)
+	}
+	return exec.CommandContext(ctx, path, resolved...)
 }
 
-// FFprobe is exec.CommandContext for the ffprobe at path, with its input whitelisted.
+// FFprobe is exec.CommandContext for the ffprobe at path, with its input whitelisted. Under
+// WithRemoteSource a RemoteSourceInput input opens the relay URL instead.
 func FFprobe(ctx context.Context, path string, arguments ...string) *exec.Cmd {
+	if sourceURL := remoteSource(ctx); sourceURL != "" && slices.Contains(arguments, RemoteSourceInput) &&
+		!isInformational(arguments) {
+		options := remoteSourceOptions()
+		if limit := ThreadLimit(ctx); limit > 0 {
+			options = append(options, "-threads", strconv.Itoa(limit))
+		}
+		resolved := append(options, arguments...)
+		for index, argument := range resolved {
+			if argument == RemoteSourceInput {
+				resolved[index] = sourceURL
+			}
+		}
+		return exec.CommandContext(ctx, path, resolved...)
+	}
 	return exec.CommandContext(ctx, path, FFprobeArgs(arguments, ThreadLimit(ctx))...)
+}
+
+type remoteSourceKey struct{}
+
+// remoteSourceRequests are the HTTP options of a generation job's relay input. FFmpeg asks for
+// bounded 32 KiB ranges on one kept-alive connection, each only when it has read the last: the
+// blocks a local FFmpeg reads a file in, so what it asks for is what it would read locally. The
+// relay reads ahead only along ranges that follow one another. Its socket buffer is bounded too,
+// so little that it has not read is in flight when it seeks.
+var remoteSourceRequests = []string{"-multiple_requests", "1", "-initial_request_size", "32768",
+	"-request_size", "32768", "-recv_buffer_size", "65536"}
+
+// remoteSourceOptions are the input options of a RemoteSourceInput input under WithRemoteSource.
+func remoteSourceOptions() []string {
+	return append([]string{"-protocol_whitelist", RemoteSourceProtocols, "-format_whitelist", RemoteSourceFormats},
+		remoteSourceRequests...)
+}
+
+// WithRemoteSource returns ctx under which FFmpeg and FFprobe open every RemoteSourceInput input as
+// sourceURL, a worker's loopback source relay, under RemoteSourceProtocols and RemoteSourceFormats.
+// Every other input keeps ProtocolWhitelist. Without it RemoteSourceInput is passed through as it
+// is, and FFmpeg has no protocol that opens it.
+func WithRemoteSource(ctx context.Context, sourceURL string) (context.Context, error) {
+	if err := validateLoopbackSourceURL(sourceURL); err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, remoteSourceKey{}, sourceURL), nil
+}
+
+func remoteSource(ctx context.Context) string {
+	sourceURL, _ := ctx.Value(remoteSourceKey{}).(string)
+	return sourceURL
+}
+
+// remoteSourceInputs widens the whitelist FFmpegArgs placed before each RemoteSourceInput input,
+// adds the single-file format list and puts sourceURL in its place.
+func remoteSourceInputs(arguments []string, sourceURL string) []string {
+	result := make([]string, 0, len(arguments)+4)
+	for index := 0; index < len(arguments); index++ {
+		if index+3 < len(arguments) && arguments[index] == "-protocol_whitelist" &&
+			arguments[index+1] == ProtocolWhitelist && arguments[index+2] == "-i" && arguments[index+3] == RemoteSourceInput {
+			result = append(append(result, remoteSourceOptions()...), "-i", sourceURL)
+			index += 3
+			continue
+		}
+		result = append(result, arguments[index])
+	}
+	return result
 }
 
 var forbiddenRemoteOptions = []string{"-protocol_whitelist", "-protocol_blacklist", "-format_whitelist"}
